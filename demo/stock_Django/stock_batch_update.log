@@ -73136,3 +73136,4 @@ CREATE TABLE stock_cost_us_temp (
 2026-03-01 22:48:54,932 [INFO] YahooQuery Fallback Success for ['NVDA']
 2026-03-01 22:48:55,084 [INFO] 成功更新 stock_cost_us
 2026-03-01 22:48:55,085 [INFO] 單一更新 NVDA 成功上傳 9 筆資料
+2026-04-13 00:11:51,866 [INFO] 已輪替 User-Agent: Mozilla/5.0 (Windows NT 10.0; ...
