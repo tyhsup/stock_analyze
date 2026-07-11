@@ -228,10 +228,22 @@
                 });
             }
 
-            // 觸發 resize 讓 ApexCharts 自適應高度
+            // 延遲執行，確保 DOM reflow 完成後僅對當前可見的圖表觸發 resize
             setTimeout(() => {
-                window.dispatchEvent(new Event('resize'));
-            }, 100);
+                if (window.macroCharts) {
+                    Object.entries(window.macroCharts).forEach(([id, chartInstance]) => {
+                        const el = document.getElementById(id);
+                        // 關鍵防禦：僅在元素目前在 DOM 中可見 (display !== none) 時才進行重新渲染
+                        if (el && el.offsetParent !== null && chartInstance) {
+                            try {
+                                chartInstance.updateOptions({}, false, true);
+                            } catch (e) {
+                                console.error("Error updating chart options:", id, e);
+                            }
+                        }
+                    });
+                }
+            }, 150);
         }
 
         function fetchMacroData() {
@@ -279,6 +291,20 @@
         }
 
         function renderDashboard(res) {
+            // 銷毀舊圖表實體以防重複渲染事件與內存洩漏
+            if (window.macroCharts) {
+                Object.values(window.macroCharts).forEach(chart => {
+                    if (chart) {
+                        try {
+                            chart.destroy();
+                        } catch (e) {
+                            console.error("銷毀舊圖表失敗:", e);
+                        }
+                    }
+                });
+            }
+            window.macroCharts = {};
+
             const usData = res.us;
             const twData = res.tw;
 
@@ -391,7 +417,8 @@
                 theme: { mode: 'dark' },
                 legend: { position: 'top', fontSize: '14px' }
             };
-            new ApexCharts(document.querySelector("#chart-tw-liquidity"), twOptions).render();
+            window.macroCharts['chart-tw-liquidity'] = new ApexCharts(document.querySelector("#chart-tw-liquidity"), twOptions);
+            window.macroCharts['chart-tw-liquidity'].render();
 
             // A2. 美國流動性圖表
             const usM1_series = sliceData(usM1).map(d => ({ x: d.date, y: d.value }));
@@ -422,7 +449,8 @@
                 theme: { mode: 'dark' },
                 legend: { position: 'top', fontSize: '14px' }
             };
-            new ApexCharts(document.querySelector("#chart-us-liquidity"), usOptions).render();
+            window.macroCharts['chart-us-liquidity'] = new ApexCharts(document.querySelector("#chart-us-liquidity"), usOptions);
+            window.macroCharts['chart-us-liquidity'].render();
 
 
             // B1. 台灣通膨圖表
@@ -452,7 +480,8 @@
                 theme: { mode: 'dark' },
                 legend: { position: 'top', fontSize: '14px' }
             };
-            new ApexCharts(document.querySelector("#chart-tw-inflation"), twCpiOptions).render();
+            window.macroCharts['chart-tw-inflation'] = new ApexCharts(document.querySelector("#chart-tw-inflation"), twCpiOptions);
+            window.macroCharts['chart-tw-inflation'].render();
 
             // B2. 美國通膨圖表
             const usCPI_series = sliceData(usCPI).map(d => ({ x: d.date, y: d.value }));
@@ -483,7 +512,8 @@
                 theme: { mode: 'dark' },
                 legend: { position: 'top', fontSize: '14px' }
             };
-            new ApexCharts(document.querySelector("#chart-us-inflation"), usCpiOptions).render();
+            window.macroCharts['chart-us-inflation'] = new ApexCharts(document.querySelector("#chart-us-inflation"), usCpiOptions);
+            window.macroCharts['chart-us-inflation'].render();
 
 
             // C1. 台灣金融政策環境 (雙 Y 軸)
@@ -522,7 +552,8 @@
                 theme: { mode: 'dark' },
                 legend: { position: 'top', fontSize: '14px' }
             };
-            new ApexCharts(document.querySelector("#chart-tw-policy"), twPolicyOptions).render();
+            window.macroCharts['chart-tw-policy'] = new ApexCharts(document.querySelector("#chart-tw-policy"), twPolicyOptions);
+            window.macroCharts['chart-tw-policy'].render();
 
             // C2. 美國政策利率與美債利差 (雙 Y 軸)
             const usFed_series = sliceData(usFed).map(d => ({ x: d.date, y: d.value }));
@@ -560,7 +591,8 @@
                 theme: { mode: 'dark' },
                 legend: { position: 'top', fontSize: '14px' }
             };
-            new ApexCharts(document.querySelector("#chart-us-policy"), usPolicyOptions).render();
+            window.macroCharts['chart-us-policy'] = new ApexCharts(document.querySelector("#chart-us-policy"), usPolicyOptions);
+            window.macroCharts['chart-us-policy'].render();
 
 
             // D. 美國就業市場 (雙 Y 軸，失業率 & 新增非農，美國專有)
@@ -599,7 +631,8 @@
                 theme: { mode: 'dark' },
                 legend: { position: 'top', fontSize: '14px' }
             };
-            new ApexCharts(document.querySelector("#chart-us-employment"), usEmpOptions).render();
+            window.macroCharts['chart-us-employment'] = new ApexCharts(document.querySelector("#chart-us-employment"), usEmpOptions);
+            window.macroCharts['chart-us-employment'].render();
         }
     </script>
 </body>
