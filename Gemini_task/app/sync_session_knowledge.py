@@ -6,8 +6,11 @@ import glob
 from datetime import datetime
 
 # 設定常數路徑
-BRAIN_BASE_DIR = r"C:\Users\許廷宇\.gemini\antigravity-ide\brain"
-VAULT_DIR = r"E:\Obsidian_knowledge\antigravity_knowledge\knowledge"
+BRAIN_BASE_DIR = os.getenv(
+    "BRAIN_BASE_DIR",
+    os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-ide", "brain"),
+)
+VAULT_DIR = os.getenv("SYNC_VAULT_DIR", r"E:\Obsidian_knowledge\antigravity_knowledge\knowledge")
 
 def get_latest_brain_dir():
     """

@@ -16,9 +16,6 @@ Including another URLconf
 """
 from django.contrib import admin
 from django.urls import path, include
-#from member.views import show_member_info
-#from member.views import receive_Data
-#from ClassServices.views import studentMethod
 from stock_Django.views import (
     home, News_display, refresh_status_api, news_refresh_api, 
     gemini_advisor_analysis,

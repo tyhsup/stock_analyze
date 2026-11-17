@@ -3,7 +3,8 @@ from datetime import datetime, date, timedelta
 from decimal import Decimal
 import pandas as pd
 from django.db import transaction
-from edgar import Company, set_identity
+from edgar import Company
+from .edgar_identity import configure_edgar_identity
 from sec_edgar.models import SecInsiderTrades
 from .edgar_cli_bridge import EdgarCLIBridge
 
@@ -14,7 +15,7 @@ class EdgarInsiderService:
     內部人交易服務層。
     """
     def __init__(self):
-        set_identity("sum998888@gmail.com")
+        configure_edgar_identity()
         self.cli_bridge = EdgarCLIBridge()
 
     @transaction.atomic

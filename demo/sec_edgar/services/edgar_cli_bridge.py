@@ -2,6 +2,7 @@ import subprocess
 import os
 import json
 from typing import Optional, Dict, Any
+from .edgar_identity import resolve_contact_email
 
 class EdgarCLIBridge:
     """
@@ -10,9 +11,23 @@ class EdgarCLIBridge:
     def __init__(self):
         self._available: Optional[bool] = None
         # Windows 的預設安裝路徑
+        pp_edgar_path = (os.getenv("PP_EDGAR_PATH") or "").strip()
         self.default_paths = [
-            "edgar-pp-cli",  # 系統 PATH 優先
-            r"C:\Users\許廷宇\AppData\Local\Programs\PrintingPress\bin\edgar-pp-cli.exe",
+            p
+            for p in [
+                pp_edgar_path,
+                "edgar-pp-cli",  # 系統 PATH 優先
+                os.path.join(
+                    os.path.expanduser("~"),
+                    "AppData",
+                    "Local",
+                    "Programs",
+                    "PrintingPress",
+                    "bin",
+                    "edgar-pp-cli.exe",
+                ),
+            ]
+            if p
         ]
         self.resolved_path: Optional[str] = None
 
@@ -49,8 +64,7 @@ class EdgarCLIBridge:
         獲取合併了環境變數與 .env 中設定的 env dict。
         """
         env = os.environ.copy()
-        email = os.getenv("COMPANY_PP_CONTACT_EMAIL", "sum998888@gmail.com")
-        env["COMPANY_PP_CONTACT_EMAIL"] = email
+        env["COMPANY_PP_CONTACT_EMAIL"] = resolve_contact_email()
         return env
 
     def is_available(self) -> bool:

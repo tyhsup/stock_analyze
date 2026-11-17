@@ -29,11 +29,24 @@ if GEMINI_TASK_DIR.exists() and str(GEMINI_TASK_DIR) not in sys.path:
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.0/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.getenv('SECRET_KEY', 'django-insecure-&ylodbrn(rl81#fb*@h$vf55hbaw*!g%vf#92ffenc6rc1082(')
+from django.core.exceptions import ImproperlyConfigured
+from django.core.management.utils import get_random_secret_key
+from dotenv import load_dotenv
+
+for _candidate_env in (BASE_DIR / 'stock_Django' / '.env', BASE_DIR / '.env'):
+    if _candidate_env.exists():
+        load_dotenv(_candidate_env, override=False)
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.getenv('DEBUG', 'True').lower() in ('true', '1', 'yes')
+DEBUG = os.getenv('DEBUG', 'False').strip().lower() in ('true', '1', 'yes')
+
+# SECURITY WARNING: keep the secret key used in production secret!
+_secret_key = os.getenv('SECRET_KEY', '').strip()
+if not _secret_key:
+    if not DEBUG:
+        raise ImproperlyConfigured('DEBUG=False 時必須透過環境變數設定有效的 SECRET_KEY。')
+    _secret_key = get_random_secret_key()
+SECRET_KEY = _secret_key
 
 # 網域白名單支援環境變數解析 (逗號分隔)
 _allowed_hosts_str = os.getenv('ALLOWED_HOSTS', '127.0.0.1,localhost,web')
@@ -49,14 +62,10 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
-    'member',
-    'ClassServices',
     'stock_Django',
     'market_data',
     'institutional_chips',
-    'financials',
     'valuation',
-    'web',
     'sec_edgar',
     'llm_wiki',
     'agents',
@@ -66,7 +75,7 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
-    #'django.middleware.csrf.CsrfViewMiddleware',
+    'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
@@ -97,11 +106,7 @@ WSGI_APPLICATION = 'demo.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/5.0/ref/settings/#databases
 
-from dotenv import load_dotenv
-env_path = os.path.join(BASE_DIR, 'stock_Django', '.env')
-if not os.path.exists(env_path):
-    env_path = os.path.join(BASE_DIR, '.env')
-load_dotenv(env_path)
+# 環境變數已於檔案開頭依優先順序載入 (stock_Django/.env -> .env)
 
 DATABASES = {
     'default': {

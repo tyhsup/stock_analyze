@@ -23,8 +23,16 @@ Thumbs.db
 
 # Environment variables & secrets
 .env
+**/.env
 .env.*
+**/.env.*
 !.env.example
+!**/.env.example
+*.pem
+!stock_Django/cacert.pem
+*.key
+*.p12
+*.pfx
 
 # Large logs & temporary files
 *.log
@@ -51,3 +59,17 @@ npm-debug.log*
 # Static & Media collected outputs (collected during build or via volume)
 staticfiles/
 media/
+
+# Local data, SQL dumps, model artifacts, scratch & backups
+*.sql
+*.db
+*.sqlite3
+*.bak
+*.h5
+*.keras
+old_version_python/
+scratch/
+aapl_error.png
+results/
+data/
+llm_wiki/data/

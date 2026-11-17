@@ -4,7 +4,8 @@ from decimal import Decimal
 import pandas as pd
 import numpy as np
 from django.db import connection, transaction
-from edgar import set_identity, Company
+from edgar import Company
+from .edgar_identity import configure_edgar_identity
 from sec_edgar.models import SecFilingIndex, Sec13fHoldings
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,7 @@ class EdgarInstitutionService:
 
     def __init__(self):
         # 確保初始化身分識別
-        set_identity("sum998888@gmail.com")
+        configure_edgar_identity()
 
     def _parse_date(self, d):
         if not d:

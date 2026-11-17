@@ -3,7 +3,8 @@ from datetime import datetime, date, timedelta
 from decimal import Decimal
 import pandas as pd
 from django.db import connection, transaction
-from edgar import search_filings, set_identity
+from edgar import search_filings
+from .edgar_identity import configure_edgar_identity
 from market_data.models import StockUS
 from sec_edgar.models import SecFilingIndex, Sec13fHoldings
 
@@ -15,7 +16,7 @@ class Edgar13FService:
     """
     def __init__(self):
         # 確保初始化身分識別
-        set_identity("sum998888@gmail.com")
+        configure_edgar_identity()
 
     def get_cusip_by_ticker(self, ticker: str) -> str:
         """
