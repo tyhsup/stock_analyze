@@ -219,9 +219,9 @@
                         </a>
                     </li>
                     <li class="nav-item">
-                        <a class="nav-link {% if request.resolver_match.url_name == 'wiki_home' %}active{% endif %}"
+                        <a class="nav-link {% if request.resolver_match.url_name == 'wiki_home' or request.resolver_match.url_name == 'ai_analysis_home' %}active{% endif %}"
                             href="{% url 'wiki_home' %}">
-                            <i class="bi bi-book me-1"></i> LLM Wiki
+                            <i class="bi bi-robot me-1"></i> AI 股票分析
                         </a>
                     </li>
                     <li class="nav-item d-flex align-items-center ms-lg-3 mt-2 mt-lg-0">

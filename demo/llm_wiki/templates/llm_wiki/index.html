@@ -1,475 +1,443 @@
 {% extends 'base.html' %}
 {% load static %}
 
-{% block title %}LLM Wiki - 專案知識庫{% endblock %}
+{% block title %}AI 股票智能分析工作台 - StockAIG{% endblock %}
 
 {% block extra_css %}
 <style>
-    /* 樹狀結構的 CSS */
-    .vault-tree ul {
-        list-style-type: none;
-        padding-left: 1.25rem;
-        margin-bottom: 0.15rem;
+    .ai-gauge-card {
+        border-left: 4px solid var(--primary-color) !important;
     }
-    .vault-tree > ul {
-        padding-left: 0;
+    .metric-pill {
+        border: 1px solid var(--card-border);
+        border-radius: 10px;
+        padding: 0.75rem 0.9rem;
+        background-color: var(--bg-light);
     }
-    .vault-tree li {
-        list-style-type: none;
-        margin: 0.1rem 0;
-        position: relative;
+    .analysis-report-body h2,
+    .analysis-report-body h3,
+    .analysis-report-body h4 {
+        margin-top: 1.1rem;
+        margin-bottom: 0.5rem;
+        font-weight: 600;
     }
-    details.vault-folder summary::-webkit-details-marker {
-        display: none;
+    .analysis-report-body ul,
+    .analysis-report-body ol {
+        padding-left: 1.35rem;
+        margin-bottom: 0.75rem;
     }
-    details.vault-folder summary {
-        list-style: none;
-        outline: none;
-        cursor: pointer;
-        user-select: none;
+    .analysis-report-body p {
+        line-height: 1.7;
+        margin-bottom: 0.65rem;
+    }
+    .analysis-report-body code {
+        padding: 0.1rem 0.35rem;
         border-radius: 4px;
-        padding: 0.2rem 0.4rem;
-        transition: background-color 0.15s;
+        background-color: rgba(13, 110, 253, 0.08);
     }
-    details.vault-folder summary:hover {
-        background-color: rgba(13, 110, 253, 0.06);
+    .example-prompt-btn {
+        text-align: left;
+        white-space: normal;
+        font-size: 0.85rem;
     }
-    details.vault-folder summary .chevron {
-        transition: transform 0.2s ease-in-out;
-        display: inline-block;
-    }
-    details.vault-folder[open] > summary .chevron {
-        transform: rotate(90deg);
-    }
-    .vault-file {
-        display: flex;
-        align-items: center;
-        padding: 0.2rem 0.4rem;
-        border-radius: 4px;
-        color: var(--text-color);
-        text-decoration: none;
-        font-size: 0.9rem;
-        transition: background-color 0.15s;
-    }
-    .vault-file:hover {
-        background-color: rgba(13, 110, 253, 0.06);
-        color: var(--primary-color) !important;
+    .history-item-btn {
+        text-align: left;
+        font-size: 0.85rem;
     }
 </style>
 {% endblock %}
 
 {% block content %}
-<div class="container-fluid mt-4">
-    <div class="row">
-        <div class="col-md-3">
-            <div class="card shadow-sm mb-4">
-                <div class="card-header bg-dark text-white d-flex justify-content-between align-items-center">
-                    <h5 class="mb-0">知識庫狀態</h5>
-                    <div class="btn-group btn-group-sm">
-                        <button id="btn-sync" class="btn btn-sm btn-success" title="僅比對 SHA-256 變更檔案進行增量更新 (推薦)">差異同步</button>
-                        <button id="btn-reindex" class="btn btn-sm btn-outline-secondary text-light" title="全量重新計算向量 (高 Token 消耗)">全量重建</button>
-                    </div>
-                </div>
+<div id="ai-workspace-root"
+     class="container-fluid px-0"
+     data-authorized="{{ authorized|yesno:'true,false' }}"
+     data-passcode-required="{{ passcode_required|yesno:'true,false' }}"
+     data-url-unlock="{% url 'ai_session_unlock' %}"
+     data-url-resolve="{% url 'ai_resolve' %}"
+     data-url-analyze="{% url 'ai_analyze' %}"
+     data-url-usage="{% url 'ai_usage' %}"
+     data-url-usage-config="{% url 'ai_usage_config' %}"
+     data-url-history-clear="{% url 'ai_history_clear' %}">
+
+    <!-- 隱藏預設 CSRF Token 與初始儀表數據 (Django json_script 防 XSS) -->
+    <input type="hidden" id="csrf-token-holder" value="{{ csrf_token }}">
+    {{ initial_metrics|json_script:"initial-metrics-data" }}
+
+    <!-- 若啟用存取驗證碼且尚未登入，顯示安全解鎖卡片 -->
+    <div id="session-lock-panel" class="row justify-content-center my-5 {% if authorized %}d-none{% endif %}">
+        <div class="col-md-5">
+            <div class="card shadow-sm p-4">
                 <div class="card-body">
-                    <p class="mb-1"><strong>狀態:</strong> <span id="index-status" class="badge bg-primary">{{ index_status }}</span></p>
-                    <p class="mb-2"><strong>已索引區塊:</strong> <span id="chunk-count" class="fw-bold">{{ document_count }}</span></p>
-                    
-                    <div id="pending-diff-container" class="p-2 rounded bg-light border {% if not has_pending %}d-none{% endif %}">
-                        <small class="text-muted d-block mb-1"><strong>偵測到待同步變更：</strong></small>
-                        <div class="d-flex flex-wrap gap-1">
-                            <span class="badge bg-warning text-dark" id="badge-added">新增: {{ pending_added }}</span>
-                            <span class="badge bg-info text-dark" id="badge-modified">修改: {{ pending_modified }}</span>
-                            <span class="badge bg-secondary" id="badge-deleted">刪除: {{ pending_deleted }}</span>
+                    <h4 class="fw-bold mb-2"><i class="bi bi-shield-lock text-primary me-2"></i>單使用者安全會話驗證</h4>
+                    <p class="text-muted small mb-3">本工作台已啟用存取驗證碼保護，請輸入驗證碼以建立受 CSRF 與 Session 保護的工作會話。</p>
+                    <form id="session-unlock-form">
+                        <input type="text" name="username" autocomplete="username" value="local-user" class="d-none" aria-hidden="true">
+                        <div class="mb-3">
+                            <label for="unlock-passcode-input" class="form-label small fw-semibold">存取驗證碼</label>
+                            <input type="password" id="unlock-passcode-input" class="form-control" autocomplete="current-password" placeholder="請輸入 AI_ACCESS_PASSCODE">
                         </div>
-                    </div>
+                        <div id="unlock-error-box" class="alert alert-danger py-2 small d-none"></div>
+                        <button type="submit" id="btn-unlock-session" class="btn btn-primary w-100 fw-semibold">驗證並進入分析工作台</button>
+                    </form>
                 </div>
             </div>
-            
-            <div class="card shadow-sm">
-                <div class="card-header bg-secondary text-white">
-                    <h5 class="mb-0">Vault 檔案清單</h5>
+        </div>
+    </div>
+
+    <!-- 主工作區 -->
+    <div id="ai-main-panel" class="{% if not authorized %}d-none{% endif %}">
+
+        <!-- 頂部：全域 AI 用量儀表板 -->
+        <div class="card shadow-sm ai-gauge-card mb-4">
+            <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-3">
+                <div class="d-flex align-items-center gap-2">
+                    <i class="bi bi-speedometer text-primary fs-4"></i>
+                    <div>
+                        <h5 class="mb-0 fw-bold">AI 雲端模型用量與限額儀表</h5>
+                        <small class="text-muted">即時監控全系統 Google Gemini API 請求、Token 消耗與預算水位</small>
+                    </div>
                 </div>
-                <div class="card-body p-0">
-                    <!-- 即時搜尋過濾輸入框 -->
-                    <div class="p-2 border-bottom bg-light">
-                        <div class="input-group input-group-sm">
-                            <span class="input-group-text bg-white border-end-0"><i class="bi bi-search text-muted"></i></span>
-                            <input type="text" id="tree-search" class="form-control border-start-0 ps-1" placeholder="過濾檔案 (如: 10-02, Gemini)...">
-                            <button class="btn btn-outline-secondary" type="button" id="tree-search-clear" title="清除搜尋"><i class="bi bi-x"></i></button>
+                <div class="d-flex flex-wrap align-items-center gap-2">
+                    <span id="gauge-tier-badge" class="badge bg-primary">Paid Tier 1</span>
+                    <span id="gauge-status-badge" class="badge bg-success">用量正常</span>
+                    <span id="gauge-primary-model" class="badge bg-dark">主力模型：載入中...</span>
+                    <button type="button" id="btn-toggle-usage-chart" class="btn btn-sm btn-outline-primary">
+                        <i class="bi bi-bar-chart me-1"></i>趨勢圖表
+                    </button>
+                    <button type="button" id="btn-open-quota-modal" class="btn btn-sm btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#quotaConfigModal">
+                        <i class="bi bi-sliders me-1"></i>限額設定
+                    </button>
+                    <button type="button" id="btn-refresh-usage" class="btn btn-sm btn-outline-secondary" title="重新整理用量">
+                        <i class="bi bi-arrow-clockwise"></i>
+                    </button>
+                </div>
+            </div>
+            <div class="card-body">
+                <div class="row g-3">
+                    <div class="col-xl-3 col-md-6">
+                        <div class="metric-pill h-100">
+                            <div class="d-flex justify-content-between align-items-center gap-2 small mb-1">
+                                <span class="text-muted fw-semibold">今日請求 (RPD)</span>
+                                <span id="gauge-rpd-text" class="fw-bold text-nowrap">0 / 1500</span>
+                            </div>
+                            <div class="progress" style="height: 8px;">
+                                <div id="gauge-rpd-bar" class="progress-bar bg-success" role="progressbar" style="width: 0%"></div>
+                            </div>
+                            <div class="small text-muted mt-1" id="gauge-rpd-pct">使用率：0%</div>
                         </div>
                     </div>
-                    <!-- 隱藏的原始清單，供 JS 讀取 -->
-                    <ul id="vault-raw-list" class="d-none">
-                        {% for f in files %}
-                        <li data-path="{{ f }}">{{ f }}</li>
-                        {% endfor %}
-                    </ul>
-                    <!-- 樹狀折疊結構的容器 -->
-                    <div id="vault-tree-container" class="p-2" style="max-height: 500px; overflow-y: auto;">
-                        <div class="text-center py-3 text-muted">
-                            <span class="spinner-border spinner-border-sm me-2" role="status"></span>
-                            載入中...
+                    <div class="col-xl-3 col-md-6">
+                        <div class="metric-pill h-100">
+                            <div class="d-flex justify-content-between align-items-center gap-2 small mb-1">
+                                <span class="text-muted fw-semibold">今日 Token</span>
+                                <span id="gauge-tpd-text" class="fw-bold text-nowrap">0 / 5.00M</span>
+                            </div>
+                            <div class="progress" style="height: 8px;">
+                                <div id="gauge-tpd-bar" class="progress-bar bg-primary" role="progressbar" style="width: 0%"></div>
+                            </div>
+                            <div class="small text-muted mt-1" id="gauge-token-breakdown">輸入 0 / 輸出 0 / 思考 0</div>
+                        </div>
+                    </div>
+                    <div class="col-xl-3 col-md-6">
+                        <div class="metric-pill h-100">
+                            <div class="d-flex justify-content-between align-items-center gap-2 small mb-1">
+                                <span class="text-muted fw-semibold">分鐘速率 (RPM)</span>
+                                <span id="gauge-rpm-text" class="fw-bold text-nowrap">0 / 60</span>
+                            </div>
+                            <div class="progress" style="height: 8px;">
+                                <div id="gauge-rpm-bar" class="progress-bar bg-info" role="progressbar" style="width: 0%"></div>
+                            </div>
+                            <div class="small text-muted mt-1" id="gauge-tpm-text">TPM：0 / 1.00M</div>
+                        </div>
+                    </div>
+                    <div class="col-xl-3 col-md-6">
+                        <div class="metric-pill h-100">
+                            <div class="d-flex justify-content-between align-items-center gap-2 small mb-1">
+                                <span class="text-muted fw-semibold">預估花費 (USD)</span>
+                                <span id="gauge-budget-text" class="fw-bold text-nowrap">$0.0000 / $5.00</span>
+                            </div>
+                            <div class="progress" style="height: 8px;">
+                                <div id="gauge-budget-bar" class="progress-bar bg-warning" role="progressbar" style="width: 0%"></div>
+                            </div>
+                            <div class="small text-muted mt-1" id="gauge-status-msg">用量正常</div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 可摺疊之 7 日用量趨勢與模型佔比圖 -->
+                <div id="usage-chart-collapse" class="row g-3 mt-3 d-none">
+                    <div class="col-lg-8">
+                        <div class="p-3 border rounded">
+                            <h6 class="fw-bold mb-2">近 7 日雲端 Token 與請求趨勢</h6>
+                            <div id="usage-trend-chart" style="min-height: 240px;"></div>
+                        </div>
+                    </div>
+                    <div class="col-lg-4">
+                        <div class="p-3 border rounded h-100">
+                            <h6 class="fw-bold mb-2">今日模型與模組分佈</h6>
+                            <div id="usage-model-list" class="small"></div>
                         </div>
                     </div>
                 </div>
             </div>
         </div>
 
-        <div class="col-md-9">
-            <div class="card shadow-sm h-100">
-                <div class="card-header bg-primary text-white">
-                    <h4 class="mb-0">LLM 問答助理 (Gemini 3.5 Flash)</h4>
-                </div>
-                <div class="card-body d-flex flex-column" style="height: 70vh;">
-                    <div id="chat-history" class="flex-grow-1 mb-3 p-3 border rounded bg-light" style="overflow-y: auto;">
-                        <div class="text-center text-muted mt-5">
-                            <i class="fas fa-robot fa-3x mb-3"></i>
-                            <p>歡迎使用 LLM Wiki，請輸入您的問題，我將根據知識庫內容為您解答。</p>
+        <!-- 主體雙欄：左側安全資訊/歷史/範例 + 右側對話與多維分析結果 -->
+        <div class="row g-4">
+            <div class="col-lg-4">
+                <!-- 安全與控制狀態卡 -->
+                <div class="card shadow-sm mb-4">
+                    <div class="card-header d-flex justify-content-between align-items-center">
+                        <span><i class="bi bi-shield-check text-success me-1"></i>安全與會話狀態</span>
+                        <span class="badge bg-success bg-opacity-75">CSRF + Session</span>
+                    </div>
+                    <div class="card-body small">
+                        <p class="mb-2 text-muted">所有請求均透過本機 Django Session 與 <code>X-CSRFToken</code> 保護，並於超過配額門檻時自動切換輕量模型或本地 Ollama。</p>
+                        <div class="d-flex gap-2">
+                            <button type="button" id="btn-clear-inputs" class="btn btn-sm btn-outline-secondary flex-fill">
+                                <i class="bi bi-eraser me-1"></i>清除輸入參數
+                            </button>
+                            <button type="button" id="btn-clear-history" class="btn btn-sm btn-outline-danger flex-fill">
+                                <i class="bi bi-trash me-1"></i>清除會話紀錄
+                            </button>
                         </div>
                     </div>
-                    
-                    <div class="input-group">
-                        <textarea id="chat-input" class="form-control" rows="2" placeholder="請輸入您的問題..."></textarea>
-                        <button id="btn-send" class="btn btn-primary px-4">送出 <i class="fas fa-paper-plane ms-1"></i></button>
+                </div>
+
+                <!-- 快捷任務範例 -->
+                <div class="card shadow-sm mb-4">
+                    <div class="card-header">
+                        <i class="bi bi-lightning-charge text-warning me-1"></i>快捷分析範例
+                    </div>
+                    <div class="card-body d-grid gap-2">
+                        <button type="button" class="btn btn-outline-primary btn-sm example-prompt-btn" data-prompt="請幫我分析台積電最新股價技術面、近兩週新聞情緒、近幾季財報、法人籌碼與合理估值">
+                            台積電 (2330) 全維度深度投研分析
+                        </button>
+                        <button type="button" class="btn btn-outline-primary btn-sm example-prompt-btn" data-prompt="請抓取輝達 NVDA 的最新股價、新聞情緒、財報基本面、13F 機構持股與 DCF 估值">
+                            輝達 (NVDA) 美股全維度分析
+                        </button>
+                        <button type="button" class="btn btn-outline-primary btn-sm example-prompt-btn" data-prompt="分析蘋果 AAPL 近 30 天股價走勢、毛利率表現與合理價值">
+                            蘋果 (AAPL) 股價、基本面與估值評估
+                        </button>
+                        <button type="button" class="btn btn-outline-primary btn-sm example-prompt-btn" data-prompt="幫我看鴻海 2317 最新法人籌碼動向、近期新聞與本益比估值">
+                            鴻海 (2317) 籌碼、新聞與估值檢視
+                        </button>
+                    </div>
+                </div>
+
+                <!-- 解析標的與資料時效面板 -->
+                <div id="resolved-context-card" class="card shadow-sm mb-4 d-none">
+                    <div class="card-header">
+                        <i class="bi bi-bullseye text-info me-1"></i>任務解析與資料時效
+                    </div>
+                    <div class="card-body small" id="resolved-context-body"></div>
+                </div>
+
+                <!-- 本機 Session 分析歷史 -->
+                <div class="card shadow-sm">
+                    <div class="card-header d-flex justify-content-between align-items-center">
+                        <span><i class="bi bi-clock-history me-1"></i>近期分析紀錄</span>
+                        <span id="history-count-badge" class="badge bg-secondary">{{ history_rows|length }}</span>
+                    </div>
+                    <div class="card-body p-2" id="history-list-container">
+                        {% if history_rows %}
+                            <div class="list-group list-group-flush">
+                                {% for h in history_rows %}
+                                <button type="button" class="list-group-item list-group-item-action history-item-btn" data-query="{{ h.user_query }}">
+                                    <div class="fw-semibold text-truncate">{{ h.user_query }}</div>
+                                    <div class="text-muted small">{{ h.created_at }} ・ {{ h.model_used|default:"AI" }}</div>
+                                </button>
+                                {% endfor %}
+                            </div>
+                        {% else %}
+                            <div class="text-muted small text-center py-3">尚無分析紀錄</div>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+
+            <!-- 右側：對話輸入框與分析結果工作區 -->
+            <div class="col-lg-8">
+                <div class="card shadow-sm mb-4">
+                    <div class="card-header d-flex justify-content-between align-items-center">
+                        <span><i class="bi bi-chat-dots-fill text-primary me-2"></i>AI 投資研究對話框</span>
+                        <small class="text-muted">支援台股／美股中英文股名與代號</small>
+                    </div>
+                    <div class="card-body">
+                        <div class="mb-3">
+                            <label for="ai-query-input" class="form-label small fw-semibold">請描述您想要 AI 完成的股票分析任務</label>
+                            <textarea id="ai-query-input" class="form-control" rows="3" placeholder="例如：幫我分析台積電最新的股價、新聞情緒、財報數據、法人籌碼以及目前合理估值..."></textarea>
+                        </div>
+                        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+                            <div class="form-check form-switch">
+                                <input class="form-check-input" type="checkbox" id="chk-auto-refresh" checked>
+                                <label class="form-check-label small" for="chk-auto-refresh">若資料過期，於背景自動觸發最新行情與新聞更新</label>
+                            </div>
+                            <div class="d-flex gap-2">
+                                <button type="button" id="btn-preview-resolve" class="btn btn-outline-secondary">
+                                    <i class="bi bi-search me-1"></i>預檢解析標的
+                                </button>
+                                <button type="button" id="btn-run-analysis" class="btn btn-primary px-4 fw-semibold">
+                                    <i class="bi bi-stars me-1"></i>開始 AI 分析
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- 執行狀態／錯誤／消歧義確認區 -->
+                        <div id="analysis-alert-box" class="alert mt-3 mb-0 d-none"></div>
+                        <div id="disambiguation-box" class="mt-3 p-3 border rounded d-none"></div>
+                        <div id="refresh-poll-box" class="mt-3 p-2 border rounded small d-none"></div>
+                    </div>
+                </div>
+
+                <!-- 空白引導區 -->
+                <div id="analysis-empty-state" class="card shadow-sm p-5 text-center text-muted">
+                    <i class="bi bi-robot fs-1 mb-3 text-primary"></i>
+                    <h5 class="fw-bold">輸入自然語言即可啟動全方位個股分析</h5>
+                    <p class="mb-0 small">系統將自動解析股票名稱與代號，彙整最新股價技術指標、中英文新聞情緒、季度財報、三大法人／13F 籌碼與合理估值模型，並由 Google 最新雲端模型撰寫投研結論。</p>
+                </div>
+
+                <!-- 分析結果顯示區 -->
+                <div id="analysis-result-container" class="d-none">
+                    <!-- 核心結論卡片 -->
+                    <div class="card shadow-sm mb-4">
+                        <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+                            <div>
+                                <span class="fw-bold fs-5" id="res-stock-title">--</span>
+                                <span id="res-market-badge" class="badge bg-info text-dark ms-2">--</span>
+                            </div>
+                            <div class="d-flex flex-wrap align-items-center gap-2">
+                                <span id="res-rating-badge" class="badge bg-secondary fs-6">--</span>
+                                <span id="res-model-badge" class="badge bg-dark">--</span>
+                                <span id="res-token-badge" class="badge bg-outline-secondary border text-body">--</span>
+                            </div>
+                        </div>
+                        <div class="card-body">
+                            <h5 id="res-headline" class="fw-bold mb-3">--</h5>
+                            <div class="row g-3">
+                                <div class="col-md-6">
+                                    <div class="p-3 border rounded h-100">
+                                        <h6 class="fw-bold text-success mb-2"><i class="bi bi-check-circle me-1"></i>核心分析重點</h6>
+                                        <ul id="res-thesis-list" class="small mb-0 ps-3"></ul>
+                                    </div>
+                                </div>
+                                <div class="col-md-6">
+                                    <div class="p-3 border rounded h-100">
+                                        <h6 class="fw-bold text-danger mb-2"><i class="bi bi-exclamation-triangle me-1"></i>風險與數據缺口</h6>
+                                        <ul id="res-risk-list" class="small mb-0 ps-3"></ul>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 多維度詳細資料分頁籤 -->
+                    <div class="card shadow-sm">
+                        <div class="card-header pb-0 border-bottom-0">
+                            <ul class="nav nav-tabs card-header-tabs flex-nowrap overflow-x-auto overflow-y-hidden small" id="analysisDetailTabs" role="tablist">
+                                <li class="nav-item" role="presentation">
+                                    <button class="nav-link active text-nowrap px-2 px-xl-3" id="tab-report-btn" data-bs-toggle="tab" data-bs-target="#tab-report" type="button" role="tab">AI 投研報告</button>
+                                </li>
+                                <li class="nav-item" role="presentation">
+                                    <button class="nav-link text-nowrap px-2 px-xl-3" id="tab-price-btn" data-bs-toggle="tab" data-bs-target="#tab-price" type="button" role="tab">股價與技術面</button>
+                                </li>
+                                <li class="nav-item" role="presentation">
+                                    <button class="nav-link text-nowrap px-2 px-xl-3" id="tab-news-btn" data-bs-toggle="tab" data-bs-target="#tab-news" type="button" role="tab">最新新聞</button>
+                                </li>
+                                <li class="nav-item" role="presentation">
+                                    <button class="nav-link text-nowrap px-2 px-xl-3" id="tab-fin-btn" data-bs-toggle="tab" data-bs-target="#tab-fin" type="button" role="tab">財報基本面</button>
+                                </li>
+                                <li class="nav-item" role="presentation">
+                                    <button class="nav-link text-nowrap px-2 px-xl-3" id="tab-chips-btn" data-bs-toggle="tab" data-bs-target="#tab-chips" type="button" role="tab">籌碼與總經</button>
+                                </li>
+                                <li class="nav-item" role="presentation">
+                                    <button class="nav-link text-nowrap px-2 px-xl-3" id="tab-val-btn" data-bs-toggle="tab" data-bs-target="#tab-val" type="button" role="tab">合理估值</button>
+                                </li>
+                            </ul>
+                        </div>
+                        <div class="card-body tab-content">
+                            <div class="tab-pane fade show active analysis-report-body" id="tab-report" role="tabpanel"></div>
+                            <div class="tab-pane fade" id="tab-price" role="tabpanel">
+                                <div id="price-summary-grid" class="row g-2 mb-3"></div>
+                                <div id="price-trend-chart" style="min-height: 260px;"></div>
+                            </div>
+                            <div class="tab-pane fade" id="tab-news" role="tabpanel">
+                                <div id="news-sentiment-bar" class="mb-3"></div>
+                                <div id="news-items-list" class="list-group list-group-flush"></div>
+                            </div>
+                            <div class="tab-pane fade" id="tab-fin" role="tabpanel">
+                                <div id="fin-metrics-grid" class="row g-2 mb-3"></div>
+                                <div id="fin-quarters-container"></div>
+                            </div>
+                            <div class="tab-pane fade" id="tab-chips" role="tabpanel">
+                                <div id="chips-container" class="mb-3"></div>
+                                <div id="macro-container"></div>
+                            </div>
+                            <div class="tab-pane fade" id="tab-val" role="tabpanel">
+                                <div id="valuation-container"></div>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
         </div>
     </div>
-</div>
 
-<script>
-document.addEventListener('DOMContentLoaded', function() {
-    const chatInput = document.getElementById('chat-input');
-    const btnSend = document.getElementById('btn-send');
-    const chatHistory = document.getElementById('chat-history');
-    const btnReindex = document.getElementById('btn-reindex');
-
-    // 生成並渲染樹狀摺疊結構
-    function initVaultTree() {
-        const rawList = document.querySelectorAll('#vault-raw-list li');
-        const paths = Array.from(rawList).map(li => li.getAttribute('data-path'));
-        const container = document.getElementById('vault-tree-container');
-        
-        if (!container) return;
-        if (paths.length === 0) {
-            container.innerHTML = '<div class="text-muted p-3">目前尚無檔案</div>';
-            return;
-        }
-        
-        // 智慧尋找最長共同前綴 (通常是 C:\...\knowledge\)
-        let commonPrefix = '';
-        if (paths.length > 0) {
-            const splitPaths = paths.map(p => p.replace(/\\/g, '/').split('/'));
-            let i = 0;
-            while (true) {
-                const segment = splitPaths[0][i];
-                if (!segment) break;
-                const allMatch = splitPaths.every(sp => sp[i] === segment);
-                if (allMatch) {
-                    commonPrefix += segment + '/';
-                    i++;
-                } else {
-                    break;
-                }
-            }
-        }
-        
-        // 建立樹狀結構
-        const tree = {};
-        paths.forEach(p => {
-            let relPath = p.replace(/\\/g, '/');
-            if (commonPrefix && relPath.startsWith(commonPrefix)) {
-                relPath = relPath.substring(commonPrefix.length);
-            } else {
-                const idx = relPath.indexOf('/knowledge/');
-                if (idx !== -1) {
-                    relPath = relPath.substring(idx + 11);
-                }
-            }
-            
-            const parts = relPath.split('/').filter(part => part.trim() !== '');
-            let current = tree;
-            parts.forEach((part, index) => {
-                if (!current[part]) {
-                    current[part] = {
-                        _is_file: index === parts.length - 1,
-                        _full_path: p,
-                        _children: {}
-                    };
-                }
-                current = current[part]._children;
-            });
-        });
-
-        // 遞迴渲染樹
-        function renderTree(node, name) {
-            // 如果是檔案
-            if (node._is_file) {
-                return `
-                    <li class="mb-1">
-                        <span class="vault-file text-truncate d-flex align-items-center" title="${node._full_path}" style="cursor: pointer;" data-full-path="${node._full_path}">
-                            <i class="bi bi-file-earmark-text text-secondary me-2"></i>
-                            <span class="text-truncate">${name}</span>
-                        </span>
-                    </li>
-                `;
-            }
-            
-            // 如果是資料夾
-            let childrenHtml = '';
-            const sortedKeys = Object.keys(node._children).sort((a, b) => {
-                const nodeA = node._children[a];
-                const nodeB = node._children[b];
-                if (nodeA._is_file !== nodeB._is_file) {
-                    return nodeA._is_file ? 1 : -1;
-                }
-                // 檔案節點採用降冪排序 (最新日期 2026-10 排在 2026-07 之前)
-                if (nodeA._is_file && nodeB._is_file) {
-                    return b.localeCompare(a);
-                }
-                return a.localeCompare(b);
-            });
-            
-            sortedKeys.forEach(key => {
-                childrenHtml += renderTree(node._children[key], key);
-            });
-            
-            // 預設將資料夾展開 (open)
-            return `
-                <li class="mb-1 vault-folder-item">
-                    <details class="vault-folder" open>
-                        <summary class="d-flex align-items-center py-1">
-                            <i class="chevron bi bi-chevron-right text-muted me-1 small"></i>
-                            <i class="bi bi-folder-fill text-warning me-2"></i>
-                            <span class="fw-semibold text-truncate" style="font-size: 0.9rem;">${name}</span>
-                        </summary>
-                        <ul class="ps-3 border-start ms-2">
-                            ${childrenHtml}
-                        </ul>
-                    </details>
-                </li>
-            `;
-        }
-        
-        // 渲染頂層節點
-        let finalHtml = '<ul class="vault-tree p-0 m-0">';
-        const sortedTopKeys = Object.keys(tree).sort((a, b) => {
-            const nodeA = tree[a];
-            const nodeB = tree[b];
-            if (nodeA._is_file !== nodeB._is_file) {
-                return nodeA._is_file ? 1 : -1;
-            }
-            return a.localeCompare(b);
-        });
-        
-        sortedTopKeys.forEach(key => {
-            finalHtml += renderTree(tree[key], key);
-        });
-        finalHtml += '</ul>';
-        
-        container.innerHTML = finalHtml;
-
-        // 綁定檔案點擊事件：將檔名或完整路徑填入輸入框
-        document.querySelectorAll('.vault-file').forEach(item => {
-            item.addEventListener('click', function() {
-                const fullPath = this.getAttribute('data-full-path');
-                const fileName = this.querySelector('span').textContent;
-                chatInput.value = `請說明 ${fileName} 檔案的主要內容與架構。`;
-                chatInput.focus();
-            });
-        });
-
-        // 綁定即時搜尋過濾功能
-        const searchInput = document.getElementById('tree-search');
-        const clearBtn = document.getElementById('tree-search-clear');
-
-        if (searchInput) {
-            let debounceTimer = null;
-            function applyTreeFilter() {
-                const filterVal = searchInput.value.trim().toLowerCase();
-                const allFileItems = container.querySelectorAll('.vault-file');
-                const allFolders = container.querySelectorAll('.vault-folder');
-
-                if (!filterVal) {
-                    // 清空搜尋時：恢復所有檔案與資料夾顯示，頂層預設 open
-                    allFileItems.forEach(el => {
-                        el.closest('li').style.display = '';
-                    });
-                    allFolders.forEach(el => {
-                        el.closest('li').style.display = '';
-                    });
-                    return;
-                }
-
-                // 隱藏所有檔案與資料夾，再顯示命中的部分
-                allFileItems.forEach(el => {
-                    const li = el.closest('li');
-                    const text = el.textContent.toLowerCase();
-                    if (text.includes(filterVal)) {
-                        li.style.display = '';
-                        // 向上將所有父層 details 展開並設為顯示
-                        let parent = li.parentElement;
-                        while (parent && parent !== container) {
-                            if (parent.tagName === 'DETAILS' && parent.classList.contains('vault-folder')) {
-                                parent.open = true;
-                                parent.closest('li').style.display = '';
-                            }
-                            parent = parent.parentElement;
-                        }
-                    } else {
-                        li.style.display = 'none';
-                    }
-                });
-
-                // 檢查資料夾是否內部無任何可見檔案
-                allFolders.forEach(folder => {
-                    const visibleFiles = folder.querySelectorAll('.vault-file');
-                    let hasVisible = false;
-                    visibleFiles.forEach(f => {
-                        if (f.closest('li').style.display !== 'none') {
-                            hasVisible = true;
-                        }
-                    });
-                    if (!hasVisible) {
-                        folder.closest('li').style.display = 'none';
-                    }
-                });
-            }
-
-            searchInput.addEventListener('input', function() {
-                clearTimeout(debounceTimer);
-                debounceTimer = setTimeout(applyTreeFilter, 150);
-            });
-
-            if (clearBtn) {
-                clearBtn.addEventListener('click', function() {
-                    searchInput.value = '';
-                    applyTreeFilter();
-                    searchInput.focus();
-                });
-            }
-        }
-    }
-
-    initVaultTree();
-
-    function appendMessage(role, content, citations = []) {
-        const msgDiv = document.createElement('div');
-        msgDiv.className = `mb-3 ${role === 'user' ? 'text-end' : 'text-start'}`;
-        
-        let citationHtml = '';
-        if (citations && citations.length > 0) {
-            citationHtml = `<div class="mt-2 small text-muted"><strong>來源:</strong><br>${citations.join('<br>')}</div>`;
-        }
-
-        const innerHtml = `
-            <div class="d-inline-block p-3 rounded shadow-sm ${role === 'user' ? 'bg-primary text-white' : 'bg-white border'}" style="max-width: 80%; text-align: left;">
-                <div>${content.replace(/\n/g, '<br>')}</div>
-                ${citationHtml}
+    <!-- 配額設定 Modal -->
+    <div class="modal fade" id="quotaConfigModal" tabindex="-1" aria-labelledby="quotaConfigModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title fw-bold" id="quotaConfigModalLabel">調整付費 API 層級與用量上限</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="關閉"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="mb-2">
+                        <label for="cfg-tier-name" class="form-label small fw-semibold">付費層級名稱</label>
+                        <input type="text" id="cfg-tier-name" class="form-control form-control-sm" value="Paid Tier 1">
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <label for="cfg-rpd" class="form-label small fw-semibold">每日請求上限 (RPD)</label>
+                            <input type="number" id="cfg-rpd" class="form-control form-control-sm" min="1">
+                        </div>
+                        <div class="col-6">
+                            <label for="cfg-tpd" class="form-label small fw-semibold">每日 Token 上限 (TPD)</label>
+                            <input type="number" id="cfg-tpd" class="form-control form-control-sm" min="1000">
+                        </div>
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <label for="cfg-rpm" class="form-label small fw-semibold">每分鐘請求上限 (RPM)</label>
+                            <input type="number" id="cfg-rpm" class="form-control form-control-sm" min="1">
+                        </div>
+                        <div class="col-6">
+                            <label for="cfg-tpm" class="form-label small fw-semibold">每分鐘 Token 上限 (TPM)</label>
+                            <input type="number" id="cfg-tpm" class="form-control form-control-sm" min="1000">
+                        </div>
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <label for="cfg-budget" class="form-label small fw-semibold">每日預算上限 (USD)</label>
+                            <input type="number" step="0.1" id="cfg-budget" class="form-control form-control-sm" min="0.01">
+                        </div>
+                        <div class="col-6">
+                            <label for="cfg-degrade-pct" class="form-label small fw-semibold">自動降級閾值 (%)</label>
+                            <input type="number" id="cfg-degrade-pct" class="form-control form-control-sm" min="50" max="99">
+                        </div>
+                    </div>
+                    <div id="quota-modal-alert" class="alert d-none py-2 small mb-0 mt-2"></div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">取消</button>
+                    <button type="button" id="btn-save-quota-config" class="btn btn-primary btn-sm">儲存設定</button>
+                </div>
             </div>
-        `;
-        msgDiv.innerHTML = innerHtml;
-        chatHistory.appendChild(msgDiv);
-        chatHistory.scrollTop = chatHistory.scrollHeight;
-        
-        // Remove empty state message if exists
-        const emptyState = chatHistory.querySelector('.text-center.text-muted');
-        if (emptyState) {
-            emptyState.remove();
-        }
-    }
+        </div>
+    </div>
+</div>
+{% endblock %}
 
-    btnSend.addEventListener('click', async function() {
-        const query = chatInput.value.trim();
-        if (!query) return;
-
-        appendMessage('user', query);
-        chatInput.value = '';
-        chatInput.disabled = true;
-        btnSend.disabled = true;
-
-        try {
-            const response = await fetch('{% url "wiki_chat" %}', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ query: query })
-            });
-            const data = await response.json();
-            
-            if (data.error) {
-                appendMessage('bot', `Error: ${data.error}`);
-            } else if (typeof data === 'string') {
-                appendMessage('bot', data);
-            } else {
-                appendMessage('bot', data.answer, data.citations);
-            }
-        } catch (e) {
-            appendMessage('bot', `系統錯誤: ${e.message}`);
-        } finally {
-            chatInput.disabled = false;
-            btnSend.disabled = false;
-            chatInput.focus();
-        }
-    });
-
-    const btnSync = document.getElementById('btn-sync');
-    const pendingContainer = document.getElementById('pending-diff-container');
-
-    if (btnSync) {
-        btnSync.addEventListener('click', async function() {
-            btnSync.disabled = true;
-            btnSync.innerHTML = '<span class="spinner-border spinner-border-sm me-1" role="status"></span>同步中...';
-            try {
-                const response = await fetch('{% url "wiki_sync" %}', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ dry_run: false })
-                });
-                const data = await response.json();
-                if (data.error) {
-                    alert(`同步失敗: ${data.error}`);
-                } else {
-                    document.getElementById('index-status').textContent = '已載入';
-                    document.getElementById('chunk-count').textContent = data.indexed_chunks;
-                    if (pendingContainer) {
-                        pendingContainer.classList.add('d-none');
-                    }
-                    alert(`✅ 差異同步完成！\n新增檔案: ${data.added_count} 筆\n更新檔案: ${data.modified_count} 筆\n清理檔案: ${data.deleted_count} 筆\n新產生向量: ${data.chunks_added} chunks\n目前總計: ${data.indexed_chunks} chunks`);
-                }
-            } catch (e) {
-                alert(`系統通訊錯誤: ${e.message}`);
-            } finally {
-                btnSync.disabled = false;
-                btnSync.textContent = '差異同步';
-            }
-        });
-    }
-
-    btnReindex.addEventListener('click', async function() {
-        if (!confirm('警告：全量重建將會對全部知識庫（超過 1000 檔）重新呼叫 Embedding API，將消耗大量配額與時間！\n\n建議優先使用「差異同步」。是否仍要繼續全量重建？')) {
-            return;
-        }
-        btnReindex.disabled = true;
-        btnReindex.textContent = '重建中...';
-        try {
-            const response = await fetch('{% url "wiki_index" %}', { method: 'POST' });
-            const data = await response.json();
-            if (data.status === 'success') {
-                document.getElementById('index-status').textContent = '已載入';
-                document.getElementById('chunk-count').textContent = data.chunks_indexed;
-                if (pendingContainer) pendingContainer.classList.add('d-none');
-                alert(`索引全量建立成功，共處理 ${data.chunks_indexed} 個段落！`);
-            } else {
-                alert(`錯誤: ${data.error}`);
-            }
-        } catch (e) {
-            alert(`系統錯誤: ${e.message}`);
-        } finally {
-            btnReindex.disabled = false;
-            btnReindex.textContent = '全量重建';
-        }
-    });
-});
-</script>
+{% block extra_js %}
+<script src="{% static 'llm_wiki/ai_analysis.js' %}"></script>
 {% endblock %}

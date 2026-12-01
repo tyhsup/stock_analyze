@@ -1,10 +1,20 @@
 import os
+import sys
 import json
 import logging
 from datetime import datetime
 from django.http import JsonResponse, FileResponse
 from django.conf import settings
 from django.views.decorators.csrf import csrf_exempt
+
+# 防禦測試探索期間 sys.path 加入 '/' 使 '/app' 遮蔽 Gemini_task/app 命名空間套件
+_gt_dir = str(getattr(settings, "GEMINI_TASK_DIR", "") or "")
+if _gt_dir and os.path.isdir(_gt_dir):
+    if _gt_dir in sys.path:
+        sys.path.remove(_gt_dir)
+    sys.path.insert(0, _gt_dir)
+    if "app" in sys.modules and not any("Gemini_task" in p for p in getattr(sys.modules["app"], "__path__", [])):
+        sys.modules.pop("app", None)
 
 # 載入 Gemini_task 的 SQLAlchemy 核心模組
 from app.database import SessionLocal
@@ -233,6 +243,19 @@ def llm_parse_prompt(request):
         return JsonResponse({"detail": str(e)}, status=500)
 
 def get_llm_usage(request):
-    """取得今日 LLM 呼叫配額資訊"""
-    count = get_current_usage_count()
-    return JsonResponse({"count": count, "limit": DAILY_LIMIT})
+    """取得今日 LLM 呼叫配額資訊（對接全域 MySQL/Redis 用量追蹤）"""
+    try:
+        from llm_wiki.services.usage_tracker import get_dashboard_metrics
+        metrics = get_dashboard_metrics()
+        today = metrics.get("today", {})
+        limits = metrics.get("limits", {})
+        return JsonResponse({
+            "count": int(today.get("requests", 0)),
+            "limit": int(limits.get("daily_request_limit", DAILY_LIMIT)),
+            "tokens": int(today.get("total_tokens", 0)),
+            "token_limit": int(limits.get("daily_token_limit", 5000000)),
+            "tier_name": metrics.get("tier_name", "Paid Tier 1"),
+        })
+    except Exception:
+        count = get_current_usage_count()
+        return JsonResponse({"count": count, "limit": DAILY_LIMIT})
