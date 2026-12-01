@@ -522,9 +522,15 @@ def gemini_advisor_analysis(request, ticker):
         )
         
         # 區分成功與 fallback 快取時間
-        if advice.get("model_name") == "N/A":
+        is_fallback = (
+            bool(advice.get("_is_fallback"))
+            or advice.get("model_name") in ("N/A", "System Fallback Rule")
+            or advice.get("_model_source") == "System Fallback Rule"
+        )
+        if is_fallback:
             # 失敗 fallback 僅快取 60 秒（防止高頻重試擊垮後端，但不污染 24 小時快取）
-            cache.set(cache_key, advice, 60)
+            fallback_ttl = int(os.getenv("ADVISOR_FALLBACK_CACHE_TTL", "60") or 60)
+            cache.set(cache_key, advice, max(0, fallback_ttl))
         else:
             # 成功分析結果快取 24 小時 (86400 秒)
             cache.set(cache_key, advice, 86400)

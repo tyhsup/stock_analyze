@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import time
 import shutil
 import logging
 import requests
@@ -20,9 +21,10 @@ class FinancialOrchestrator:
     三級備援推理機制：優先直連 API，次之 CLI，最後本地 Ollama。
     """
     def __init__(self, model_name: Optional[str] = None, max_depth: int = 3):
-        # 優先從環境變數讀取模型名稱，若無則預設 gemini-3.1-pro-preview
-        self.model_name = model_name or os.getenv("GEMINI_ADVISOR_MODEL", "gemini-3.1-pro-preview")
+        # 環境變數僅作為優先偏好提示，實際執行時透過 AdaptiveModelRegistry 動態探索可用模型
+        self.model_name = (model_name or os.getenv("GEMINI_ADVISOR_MODEL", "")).strip() or None
         self.max_depth = max_depth
+        self._last_gemini_model: Optional[str] = None
         
         # 讀取與既有系統相同的 API Key
         self.gemini_api_key = os.getenv("GEMINI_API_KEY")
@@ -42,9 +44,9 @@ class FinancialOrchestrator:
                         break
         
         self.gemini_path = shutil.which("gemini")
-        ollama_base = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").rstrip("/")
-        self.ollama_url = f"{ollama_base}/api/generate"
-        self.ollama_model = os.getenv("OLLAMA_MODEL", "gemma4:e4b")
+        self.ollama_base = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").rstrip("/")
+        self.ollama_url = f"{self.ollama_base}/api/generate"
+        self.ollama_model = os.getenv("OLLAMA_MODEL", "").strip() or None
         
         # 定義 Tool Calling 宣告 (符合 Google API 規格)
         self.tools_declaration = [
@@ -105,62 +107,77 @@ class FinancialOrchestrator:
 
     def _call_gemini_api_direct(self, system_prompt: str, user_prompt: str, tools: Optional[List[Dict[str, Any]]] = None) -> Optional[str]:
         """
-        優先使用 requests 直接呼叫 Gemini 官方 API (HTTP POST)。
+        優先使用 AdaptiveModelRegistry 動態選模並直接呼叫 Gemini 官方 API (HTTP POST)，失敗時自動順延切換。
         """
         if not self.gemini_api_key:
             self.gemini_api_key = os.getenv("GEMINI_API_KEY")
         if not self.gemini_api_key:
             return None
-            
-        model = self.model_name
-        if "gemini-3.5-flash" in model or "gemini-3.1" in model:
-            # 在某些 API 環境中，若 v1beta 不接受 3.5-flash，可在此處向下相容
-            pass
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.gemini_api_key}"
-        headers = {"Content-Type": "application/json"}
-        
-        payload = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": f"{system_prompt}\n\n使用者輸入：{user_prompt}"}]
-                }
-            ],
-            "generationConfig": {
-                "temperature": 0.2,
-                "maxOutputTokens": 2048
-            }
+        from stock_Django.llm_adapters import AdaptiveModelRegistry, GeminiNativeAdapter, _record_usage_safe
+        candidates = AdaptiveModelRegistry.get_gemini_candidates(
+            api_key=self.gemini_api_key,
+            task_type="reasoning",
+            preferred_model=self.model_name,
+        )
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.gemini_api_key,
         }
-        
-        if tools:
-            payload["tools"] = tools
 
-        try:
-            logger.info(f"[Orchestrator] 直接調用 Gemini 官方 API ({model})...")
-            response = requests.post(url, json=payload, headers=headers, timeout=20)
-            if response.status_code == 200:
-                res_json = response.json()
-                # 檢查是否為 Tool Call 或者是 Text Response
-                candidates = res_json.get("candidates", [])
-                if not candidates:
-                    return None
-                
-                parts = candidates[0].get("content", {}).get("parts", [])
-                if not parts:
-                    return None
-                
-                # 如果是 Tool Call，回傳完整的 parts JSON 字串
-                if "functionCall" in parts[0]:
-                    return json.dumps({"type": "function_call", "calls": parts})
-                
-                return parts[0].get("text", "").strip()
-            else:
-                logger.error(f"[Orchestrator] Gemini API 請求失敗, HTTP {response.status_code}: {response.text}")
-                return None
-        except Exception as e:
-            logger.error(f"[Orchestrator] Gemini API 呼叫異常: {e}")
-            return None
+        for desc in candidates:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{desc.model_id}:generateContent"
+            max_out = GeminiNativeAdapter._compute_max_output_tokens(desc)
+            payload: Dict[str, Any] = {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [{"text": f"{system_prompt}\n\n使用者輸入：{user_prompt}"}]
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.2,
+                    "maxOutputTokens": max_out
+                }
+            }
+            if tools:
+                payload["tools"] = tools
+
+            t0 = time.time()
+            try:
+                logger.info(f"[Orchestrator] 直接調用 Gemini 官方 API ({desc.model_id})...")
+                response = requests.post(url, json=payload, headers=headers, timeout=45)
+                latency_ms = int((time.time() - t0) * 1000)
+                if response.status_code == 200:
+                    res_json = response.json()
+                    _record_usage_safe(
+                        source_module="orchestrator",
+                        provider="gemini",
+                        model_id=desc.model_id,
+                        task_type="reasoning",
+                        usage_metadata=res_json.get("usageMetadata") or {},
+                        latency_ms=latency_ms,
+                        success=True,
+                    )
+                    cand_list = res_json.get("candidates", [])
+                    if not cand_list:
+                        continue
+                    parts = cand_list[0].get("content", {}).get("parts", [])
+                    if not parts:
+                        continue
+                    self._last_gemini_model = desc.model_id
+                    # 若任意 part 含 functionCall，回傳完整 parts 陣列以保留 thoughtSignature
+                    if any("functionCall" in p for p in parts if isinstance(p, dict)):
+                        return json.dumps({"type": "function_call", "calls": parts, "model": desc.model_id})
+                    text_out = GeminiNativeAdapter._extract_parts_text(parts)
+                    if text_out:
+                        return text_out
+                else:
+                    logger.warning(f"[Orchestrator] 模型 {desc.model_id} 呼叫失敗 HTTP {response.status_code}: {response.text[:160]}")
+            except Exception as e:
+                logger.warning(f"[Orchestrator] 模型 {desc.model_id} 呼叫異常: {e}")
+
+        return None
 
     def _call_gemini_cli(self, system_prompt: str, user_prompt: str) -> Optional[str]:
         """
@@ -176,11 +193,12 @@ class FinancialOrchestrator:
         if self.gemini_api_key:
             env["GEMINI_API_KEY"] = self.gemini_api_key
 
-        args = [self.gemini_path, "-m", self.model_name, "--skip-trust", "-p", full_prompt]
+        cli_model = self._last_gemini_model or self.model_name or "gemini-flash-latest"
+        args = [self.gemini_path, "-m", cli_model, "--skip-trust", "-p", full_prompt]
         
         try:
-            logger.info(f"[Orchestrator] 調用 gemini CLI ({self.model_name})...")
-            result = subprocess.run(args, capture_output=True, env=env, shell=False, timeout=20)
+            logger.info(f"[Orchestrator] 調用 gemini CLI ({cli_model})...")
+            result = subprocess.run(args, capture_output=True, env=env, shell=False, timeout=30)
             if result.returncode != 0:
                 return None
             
@@ -196,24 +214,13 @@ class FinancialOrchestrator:
 
     def _call_ollama_fallback(self, system_prompt: str, user_prompt: str) -> Optional[str]:
         """
-        備援方案 2: 本地 Ollama
+        備援方案 2: 透過 AdaptiveModelRegistry 動態探索本地 Ollama 模型執行備援
         """
-        logger.warning(f"[Orchestrator] 啟動本地 Ollama ({self.ollama_model}) 作為最終備援...")
+        from stock_Django.llm_adapters import OllamaFallbackAdapter
         combined_prompt = f"{system_prompt}\n\n使用者輸入：{user_prompt}"
-        payload = {
-            "model": self.ollama_model,
-            "prompt": combined_prompt,
-            "stream": False,
-            "options": { "temperature": 0.2, "num_ctx": 4096 }
-        }
-        try:
-            response = requests.post(self.ollama_url, json=payload, timeout=60)
-            if response.status_code == 200:
-                return response.json().get("response", "").strip()
-            return None
-        except Exception as e:
-            logger.error(f"[Orchestrator] Ollama 呼叫異常: {e}")
-            return None
+        ollama_adapter = OllamaFallbackAdapter(base_url=self.ollama_base)
+        logger.warning(f"[Orchestrator] 啟動本地 Ollama 自適應備援 ({self.ollama_base})...")
+        return ollama_adapter.generate_text(combined_prompt, model=self.ollama_model)
 
     def ask_llm(self, system_prompt: str, user_prompt: str) -> Optional[str]:
         """
@@ -249,15 +256,15 @@ class FinancialOrchestrator:
         try:
             parsed = json.loads(first_res)
             if isinstance(parsed, dict) and parsed.get("type") == "function_call":
-                # 觸發了 Tool Calling！
+                # 3. 提取 Function Call 名稱與參數（跳過前置思考 part）
                 calls = parsed.get("calls", [])
-                func_call = calls[0].get("functionCall", {})
+                func_call = next((p.get("functionCall", {}) for p in calls if isinstance(p, dict) and "functionCall" in p), {})
                 func_name = func_call.get("name")
                 args = func_call.get("args", {})
                 
                 logger.info(f"[Orchestrator] 檢測到 Tool Call: {func_name}，參數: {args}")
                 
-                # 3. 在本地執行 SQL 查詢
+                # 4. 在本地執行 SQL 查詢
                 tool_output = {}
                 if func_name == "query_taiwan_chips":
                     symbol = args.get("symbol")
@@ -268,11 +275,15 @@ class FinancialOrchestrator:
                     limit = args.get("limit", 10)
                     tool_output = mcp_local_db_server.query_us_market_data(symbol, limit)
                 
-                # 4. 將數據回傳給 Gemini 進行最終分析
+                # 5. 將數據回傳給與第一輪相同的 Gemini 模型（保留完整 calls 與 thoughtSignature）
                 if not self.gemini_api_key:
                     self.gemini_api_key = os.getenv("GEMINI_API_KEY")
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent?key={self.gemini_api_key}"
-                headers = {"Content-Type": "application/json"}
+                target_model = parsed.get("model") or self._last_gemini_model or self.model_name or "gemini-flash-latest"
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent"
+                headers = {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": self.gemini_api_key or "",
+                }
                 
                 second_payload = {
                     "contents": [
@@ -298,17 +309,28 @@ class FinancialOrchestrator:
                     ],
                     "tools": self.tools_declaration
                 }
-                logger.info("[Orchestrator] 將本地查詢數據回傳給 Gemini 進行整合分析...")
-                sec_resp = requests.post(url, json=second_payload, headers=headers, timeout=25)
+                logger.info(f"[Orchestrator] 將本地查詢數據回傳給 Gemini ({target_model}) 進行整合分析...")
+                t1 = time.time()
+                sec_resp = requests.post(url, json=second_payload, headers=headers, timeout=45)
+                sec_latency = int((time.time() - t1) * 1000)
                 if sec_resp.status_code == 200:
-                    candidates = sec_resp.json().get("candidates", [])
+                    sec_json = sec_resp.json()
+                    from stock_Django.llm_adapters import GeminiNativeAdapter, _record_usage_safe
+                    _record_usage_safe(
+                        source_module="orchestrator",
+                        provider="gemini",
+                        model_id=target_model,
+                        task_type="reasoning",
+                        usage_metadata=sec_json.get("usageMetadata") or {},
+                        latency_ms=sec_latency,
+                        success=True,
+                    )
+                    candidates = sec_json.get("candidates", [])
                     if candidates:
-                        return candidates[0].get("content", {}).get("parts", [])[0].get("text", "").strip()
+                        parts = candidates[0].get("content", {}).get("parts", [])
+                        return GeminiNativeAdapter._extract_parts_text(parts)
                 else:
-                    logger.error(f"[Orchestrator] 第二輪 API 呼叫失敗，HTTP {sec_resp.status_code}: {sec_resp.text}")
-                    os.makedirs('scratch', exist_ok=True)
-                    with open('scratch/django_error.log', 'w', encoding='utf-8') as ef:
-                        ef.write(f"HTTP {sec_resp.status_code}: {sec_resp.text}\nAPI Key: {self.gemini_api_key}\n")
+                    logger.error(f"[Orchestrator] 第二輪 API 呼叫失敗，HTTP {sec_resp.status_code}: {sec_resp.text[:200]}")
                 
                 return f"已成功查詢到數據，但在生成最終報告時發生錯誤。數據摘要：{json.dumps(tool_output, ensure_ascii=False)[:300]}..."
         except json.JSONDecodeError:

@@ -48,8 +48,8 @@ services:
       -k uvicorn.workers.UvicornWorker
       --bind 0.0.0.0:8000
       --workers 4
-      --timeout 30
-      --graceful-timeout 30
+      --timeout 120
+      --graceful-timeout 120
       --max-requests 1000
       --max-requests-jitter 50
       --access-logfile -
@@ -66,6 +66,12 @@ services:
       - PYTHONUNBUFFERED=1
       - DEBUG=False
       - COLLECT_STATIC=0
+      - LLM_AUTO_DISCOVERY=${LLM_AUTO_DISCOVERY:-True}
+      - LLM_REGISTRY_TTL=${LLM_REGISTRY_TTL:-900}
+      - OLLAMA_TIMEOUT=${OLLAMA_TIMEOUT:-120}
+      - OLLAMA_DISABLE_THINKING=${OLLAMA_DISABLE_THINKING:-True}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - stock_network_prod
     depends_on:
@@ -145,6 +151,12 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
       - DEBUG=False
+      - LLM_AUTO_DISCOVERY=${LLM_AUTO_DISCOVERY:-True}
+      - LLM_REGISTRY_TTL=${LLM_REGISTRY_TTL:-900}
+      - OLLAMA_TIMEOUT=${OLLAMA_TIMEOUT:-120}
+      - OLLAMA_DISABLE_THINKING=${OLLAMA_DISABLE_THINKING:-True}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - stock_network_prod
     depends_on:
@@ -177,6 +189,12 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
       - DEBUG=False
+      - LLM_AUTO_DISCOVERY=${LLM_AUTO_DISCOVERY:-True}
+      - LLM_REGISTRY_TTL=${LLM_REGISTRY_TTL:-900}
+      - OLLAMA_TIMEOUT=${OLLAMA_TIMEOUT:-120}
+      - OLLAMA_DISABLE_THINKING=${OLLAMA_DISABLE_THINKING:-True}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - stock_network_prod
     depends_on:

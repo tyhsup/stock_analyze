@@ -22,8 +22,6 @@ services:
       - .:/app
       # 外部排程/任務模組掛載 (含 scheduler.db)
       - ../Gemini_task:/app/Gemini_task
-      # 外部 Obsidian 全域知識庫掛載
-      - E:/Obsidian_knowledge/antigravity_knowledge/knowledge:/app/knowledge_vault
       # 靜態與媒體資源持久化卷
       - static_volume:/app/staticfiles
       - media_volume:/app/media
@@ -34,10 +32,11 @@ services:
       - DEBUG=True
       - COLLECT_STATIC=0
       - OLLAMA_BASE_URL=http://host.docker.internal:11434
-      - OLLAMA_MODEL=gemma4:e4b
-      - GEMINI_ADVISOR_MODEL=gemini-3.1-pro-preview
-      - GEMINI_MACRO_MODEL=gemini-3.1-pro-preview
-      - GEMINI_NEWS_MODEL=gemini-3.1-pro-preview
+      - LLM_AUTO_DISCOVERY=True
+      - LLM_REGISTRY_TTL=900
+      - OLLAMA_TIMEOUT=120
+      - OLLAMA_DISABLE_THINKING=True
+      # 注意：模型名稱交由 .env 作為優先偏好提示 (Preference Hint)，不再於 compose 寫死鎖定，失敗時自動順延切換可用模型
     # 相容非 Windows Docker Desktop (如原生 Linux) 的 host.docker.internal 解析
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -115,7 +114,6 @@ services:
     volumes:
       - .:/app
       - ../Gemini_task:/app/Gemini_task
-      - E:/Obsidian_knowledge/antigravity_knowledge/knowledge:/app/knowledge_vault
       - media_volume:/app/media
     env_file:
       - .env

@@ -332,8 +332,8 @@ class AgentNewsAnalyzer:
     """
 
     def __init__(self):
-        self.news_model = os.getenv("GEMINI_NEWS_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
-        logger.info(f"[AgentNewsAnalyzer] 初始化完成，指定雲端新聞分析模型: {self.news_model}")
+        self.news_model = os.getenv("GEMINI_NEWS_MODEL", "").strip() or None
+        logger.info(f"[AgentNewsAnalyzer] 初始化完成，新聞分析優先偏好模型: {self.news_model or '自動探索 (fast)'}")
 
     def analyze_news(self, news_data: dict, force_llm: bool = False, is_recent: bool = True) -> dict:
         """
@@ -411,13 +411,14 @@ class AgentNewsAnalyzer:
         ]
 
         try:
-            # 優先使用配置的 Gemini 3.8 Flash
+            # 依任務類型 fast 進行自適應選模與備援切換
             res = client.generate_json(
                 prompt=user_prompt,
                 model=self.news_model,
+                task_type="fast",
                 required_keys=required_keys
             )
-            if res and isinstance(res, dict):
+            if res and isinstance(res, dict) and not res.get("_is_fallback"):
                 # 資料正規化與安全防禦
                 return self._normalize_llm_output(res, source, content)
         except Exception as e:
@@ -474,7 +475,7 @@ class AgentNewsAnalyzer:
             "market": market,
             "impact_scope": impact,
             "reasoning_summary": summary,
-            "_model_source": data.get("_model_source", f"Gemini ({self.news_model})")
+            "_model_source": data.get("_model_source") or f"Gemini ({self.news_model or 'auto'})"
         }
 
     def _infer_market(self, source: str, content: str) -> str:

@@ -107,4 +107,4 @@ EXPOSE 8000
 
 # 入口腳本與預設 ASGI 啟動指令 (Gunicorn + UvicornWorker)
 ENTRYPOINT ["/app/entrypoint.sh"]
-CMD ["gunicorn", "demo.asgi:application", "-k", "uvicorn.workers.UvicornWorker", "--bind", "0.0.0.0:8000", "--workers", "4", "--timeout", "30", "--graceful-timeout", "30", "--max-requests", "1000", "--max-requests-jitter", "50", "--access-logfile", "-", "--error-logfile", "-"]
+CMD ["gunicorn", "demo.asgi:application", "-k", "uvicorn.workers.UvicornWorker", "--bind", "0.0.0.0:8000", "--workers", "4", "--timeout", "120", "--graceful-timeout", "120", "--max-requests", "1000", "--max-requests-jitter", "50", "--access-logfile", "-", "--error-logfile", "-"]

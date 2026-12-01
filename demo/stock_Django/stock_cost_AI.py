@@ -395,12 +395,12 @@ class IntegratedStockPredModel:
             f"並用 80 字以內的一段精煉中文給出具體的總體經濟觀點評語，不要有任何多餘的引言或格式標記。"
         )
         
-        # 呼叫雙軌 LLM 客戶端 (優先使用歷史指定總經模型 gemini-3.1-pro-preview，容錯回退至宿主機 Ollama)
+        # 呼叫雙軌 LLM 客戶端 (依自適應探索與環境偏好選擇總經模型，失敗時自動順延切換)
         try:
             from .llm_adapters import get_llm_client
             client = get_llm_client()
-            macro_model = os.getenv("GEMINI_MACRO_MODEL", "gemini-3.1-pro-preview")
-            res_text = client.generate_text(prompt, model=macro_model)
+            macro_model = os.getenv("GEMINI_MACRO_MODEL", "").strip() or None
+            res_text = client.generate_text(prompt, model=macro_model, task_type="macro")
             if res_text and len(res_text.strip()) > 5:
                 return res_text.strip()[:150]
         except Exception as e:
@@ -614,28 +614,24 @@ class IntegratedStockPredModel:
         
         # 呼叫雙軌 LLM 客戶端生成結構化投資建議
         try:
-            from .llm_adapters import get_llm_client
+            from .llm_adapters import format_model_display_name, get_llm_client
             client = get_llm_client()
-            parsed_response = client.generate_json(prompt, required_keys=['recommendation', 'score'])
-            
+            parsed_response = client.generate_json(
+                prompt,
+                required_keys=['recommendation', 'score'],
+                task_type='reasoning',
+            )
+
             # 驗證必要欄位與評等範圍
             rec = parsed_response.get('recommendation', '觀望')
             if rec not in ['強力賣出', '賣出', '觀望', '買進', '強力買進']:
                 parsed_response['recommendation'] = '觀望'
 
-            source_model = parsed_response.get('_model_source', '')
-            if "gemini-3.1" in source_model:
-                friendly_name = "Gemini 3.1 Pro"
-            elif "gemini-3.5" in source_model:
-                friendly_name = "Gemini 3.5 Flash"
-            elif "gemini-2.5" in source_model:
-                friendly_name = "Gemini 2.5 Flash"
-            elif "gemma-4-31b" in source_model:
-                friendly_name = "Gemma-4-31B"
-            elif "gemma4" in source_model:
-                friendly_name = "Gemma4 Local (Ollama)"
+            if parsed_response.get('_model_display_name'):
+                friendly_name = parsed_response['_model_display_name']
             else:
-                friendly_name = source_model or "Gemini 3.1 Pro"
+                source_model = parsed_response.get('_model_source', '')
+                friendly_name = format_model_display_name(source_model) if source_model else "Gemini"
             parsed_response['model_name'] = friendly_name
 
             # 雙鍵防禦相容支援 (fundamental / valuation)
@@ -645,12 +641,12 @@ class IntegratedStockPredModel:
                     d['valuation'] = d['fundamental']
                 elif 'valuation' in d and 'fundamental' not in d:
                     d['fundamental'] = d['valuation']
-                    
+
             return parsed_response
         except Exception as e:
             logger.error(f"[GeminiAdvisor] 雙軌生成建議異常: {e}")
             return self._default_advice(f"建議生成異常: {str(e)[:50]}")
-            
+
     def _default_advice(self, error_msg: str) -> dict:
         return {
             "recommendation": "觀望",
@@ -663,6 +659,7 @@ class IntegratedStockPredModel:
                 "fundamental": "暫無建議",
                 "valuation": "暫無建議"
             },
-            "model_name": "N/A"
+            "model_name": "N/A",
+            "_is_fallback": True
         }
 
