@@ -87,49 +87,124 @@ def execute_us_stock_cost(remarks: str = None):
 
 def execute_twse_investor(remarks: str = None):
     """
-    台股三大法人買賣超 (上市) 更新任務執行器
-    已整合自癒保護機制。
+    台股三大法人買賣超與融資融券 (上市) 更新任務執行器
+    已整合雙軌寫入、官方融資融券 REST 同步、快取清理與自癒保護機制。
     """
     def _task():
-        logger.info("開始更新台股三大法人買賣超 (上市)")
+        logger.info("開始更新台股三大法人買賣超與融資融券 (上市)")
+        from stock_Django.sync_margin_cli import fetch_twse_margin, save_margin_data_to_db
+        from stock_Django.data_freshness import invalidate_chip_caches
         manager = StockInvestorManager()
         manager.update_investor_data()
-        
+        margin_rows = fetch_twse_margin()
+        if margin_rows:
+            save_margin_data_to_db(margin_rows)
+        invalidate_chip_caches(None)
+
     _healing_scheduler.execute_with_healing(_task)
 
 def execute_tpex_investor(remarks: str = None):
     """
-    台股三大法人買賣超 (上櫃) 更新任務執行器
-    已整合自癒保護機制。
+    台股三大法人買賣超與融資融券 (上櫃) 更新任務執行器
+    已整合快取清理與自癒保護機制。
     """
     def _task():
-        logger.info("開始更新台股三大法人買賣超 (上櫃)")
+        logger.info("開始更新台股三大法人買賣超與融資融券 (上櫃)")
+        from stock_Django.data_freshness import invalidate_chip_caches
         manager = TPExInvestorManager()
         manager.update_all_tpex_investors()
-        
+        invalidate_chip_caches(None)
+
     _healing_scheduler.execute_with_healing(_task)
 
 def execute_us_investor(remarks: str = None):
     """
     美股三大法人持股更新任務執行器
-    若 remarks 中指定了代號 (如 AAPL,NVDA)，則更新該清單。
-    否則預設更新 ['AAPL', 'NVDA', 'TSLA']。
-    已整合自癒保護機制。
+    若 remarks 中指定了代號 (如 AAPL,NVDA)，則更新該清單；
+    否則自動選取資料庫成交活躍前 20 檔美股進行更新。
     """
     def _task():
         import re
+        from sqlalchemy import text
+        from stock_Django.data_freshness import invalidate_chip_caches
         manager = USStockInvestorManager()
         ticker_str = (remarks or "").strip()
-        
-        # 僅允許英文字母、逗號及半形/全形空格，防止將錯誤日誌或鎖庫訊息誤判為代碼
-        if ticker_str and re.match(r'^[a-zA-Z,\s，]+$', ticker_str):
+
+        if ticker_str and re.match(r'^[a-zA-Z,\s，.-]+$', ticker_str):
             tickers = [t.strip().upper() for t in ticker_str.replace("，", ",").split(",") if t.strip()]
         else:
-            tickers = ['AAPL', 'NVDA', 'TSLA']
-            
-        logger.info(f"開始更新美股法人持股: {tickers}")
+            tickers = []
+            try:
+                with manager.sql_op.engine.connect() as conn:
+                    rows = conn.execute(
+                        text("""
+                            SELECT number
+                            FROM stock_cost_us
+                            WHERE Date >= DATE_SUB((SELECT MAX(Date) FROM stock_cost_us), INTERVAL 10 DAY)
+                            GROUP BY number
+                            ORDER BY SUM(Close * Volume) DESC
+                            LIMIT 20
+                        """)
+                    ).fetchall()
+                    tickers = [str(r[0]).strip().upper() for r in rows if r[0]]
+            except Exception as e_q:
+                logger.warning(f"查詢活躍美股清單失敗，回退預設清單: {e_q}")
+            if not tickers:
+                tickers = ['AAPL', 'NVDA', 'TSLA', 'MSFT', 'AMZN', 'GOOGL', 'META', 'AMD', 'TSM', 'AVGO']
+
+        logger.info(f"開始更新美股法人持股 ({len(tickers)} 檔): {tickers}")
         manager.update_investor_db(tickers)
-        
+        invalidate_chip_caches(None)
+
+    _healing_scheduler.execute_with_healing(_task)
+
+
+def execute_tw_margin_sync(remarks: str = None):
+    """台股全市場（上市＋上櫃）融資融券餘額同步任務執行器"""
+    def _task():
+        from stock_Django.sync_margin_cli import sync_recent_margin_days
+        from stock_Django.data_freshness import invalidate_chip_caches
+        days_back = 5
+        if remarks and str(remarks).strip().isdigit():
+            days_back = max(1, min(int(str(remarks).strip()), 30))
+        res = sync_recent_margin_days(days_back=days_back)
+        invalidate_chip_caches(None)
+        logger.info(f"全市場融資融券同步完成: {res}")
+
+    _healing_scheduler.execute_with_healing(_task)
+
+
+def execute_tdcc_distribution(remarks: str = None):
+    """台股集保戶全市場股權分散表每週同步任務執行器"""
+    def _task():
+        from stock_Django.stock_distribution_downloader import TDCCDistributionManager
+        from stock_Django.data_freshness import invalidate_chip_caches
+        ok = TDCCDistributionManager().run()
+        if not ok:
+            raise RuntimeError("TDCC 集保股權分散表下載或解析失敗")
+        invalidate_chip_caches(None)
+
+    _healing_scheduler.execute_with_healing(_task)
+
+
+def execute_sec_13f_sync(remarks: str = None):
+    """美股 10 大機構 SEC 13F 季度持倉同步任務執行器"""
+    def _task():
+        import time
+        import random
+        import django
+        if not os.environ.get("DJANGO_SETTINGS_MODULE"):
+            os.environ.setdefault("DJANGO_SETTINGS_MODULE", "demo.settings")
+            django.setup()
+        from sec_edgar.services.edgar_institution_service import EdgarInstitutionService
+        svc = EdgarInstitutionService()
+        target_ciks = list(svc.KNOWN_INSTITUTIONS.keys())
+        if remarks and str(remarks).strip().isdigit():
+            target_ciks = [str(remarks).strip().zfill(10)]
+        for cik in target_ciks:
+            svc.sync_institution_13f(cik, quarters_limit=1)
+            time.sleep(random.uniform(2.5, 4.5))
+
     _healing_scheduler.execute_with_healing(_task)
 
 
@@ -831,6 +906,9 @@ EXECUTORS = {
     "twse_investor": execute_twse_investor,
     "tpex_investor": execute_tpex_investor,
     "us_investor": execute_us_investor,
+    "tw_margin_sync": execute_tw_margin_sync,
+    "tdcc_distribution": execute_tdcc_distribution,
+    "sec_13f_sync": execute_sec_13f_sync,
     "tw_listed_list_update": execute_tw_listed_list_update,
     "tw_otc_list_update": execute_tw_otc_list_update,
     "us_stock_list_update": execute_us_stock_list_update,

@@ -56,12 +56,21 @@ class TPExInvestorManager:
         }
 
     def get_last_date(self) -> date:
-        """獲取新表 stock_investor_tw 中最後一筆上櫃資料的日期"""
+        """獲取新表 stock_investor_tw 中最後一筆『上櫃』代表股資料的日期（隔離上市寫入日期遮蔽）"""
         try:
-            query = "SELECT date FROM stock_investor_tw ORDER BY date DESC LIMIT 1"
+            query = "SELECT MAX(date) FROM stock_investor_tw WHERE number = '6488'"
             with self.sql.engine.connect() as conn:
                 result = conn.execute(text(query)).fetchone()
-                if result:
+                if not result or not result[0]:
+                    result = conn.execute(
+                        text("""
+                            SELECT MAX(t.date)
+                            FROM stock_investor_tw t
+                            INNER JOIN stocks_tw s ON t.number = s.symbol
+                            WHERE s.market = 'otc'
+                        """)
+                    ).fetchone()
+                if result and result[0]:
                     d_val = result[0]
                     if hasattr(d_val, 'strftime'):
                         return d_val
@@ -276,26 +285,46 @@ class TPExInvestorManager:
 
         return has_investor or has_margin
 
+    @staticmethod
+    def _is_selenium_available() -> bool:
+        """檢查執行環境是否具備可用瀏覽器與驅動，避免 Linux 容器內 chromedriver Exit 127 崩潰。"""
+        import platform
+        import shutil
+        if platform.system() == "Windows":
+            return True
+        has_browser = bool(
+            shutil.which("google-chrome")
+            or shutil.which("chromium")
+            or shutil.which("chromium-browser")
+            or os.path.exists("/usr/bin/chromium")
+        )
+        has_driver = bool(shutil.which("chromedriver") or os.path.exists("/usr/bin/chromedriver"))
+        return has_browser and has_driver
+
     def update_single_day(self, target_date: date) -> bool:
-        """更新單日之上櫃三大法人與信用交易數據，優先使用 API，失敗時 Fallback 至 Selenium 爬蟲"""
+        """更新單日之上櫃三大法人與信用交易數據；盤中或休市 API 空回應時正常略過且不啟動 Selenium (TC-02)"""
         if target_date.weekday() >= 5:
             return False
 
-        success = False
         try:
             success = self._update_single_day_api(target_date)
+            if not success:
+                logger.info(f"{target_date.strftime('%Y-%m-%d')} 今日尚無資料或逢休市（TPEx API 正常回應空資料），跳過且不啟動 Selenium。")
+            return success
         except Exception as e:
-            logger.warning(f"⚠️ API 抓取上櫃籌碼失敗，將自動 Fallback 回退至 Selenium 爬蟲 ({target_date.strftime('%Y-%m-%d')}): {e}")
+            logger.warning(f"API 抓取上櫃籌碼連線異常 ({target_date.strftime('%Y-%m-%d')}): {e}")
 
-        if not success:
-            logger.info(f"🔄 正在啟動 Selenium 備份爬蟲進行 Fallback ({target_date.strftime('%Y-%m-%d')})...")
-            try:
-                selenium_manager = TPExInvestorSeleniumManager()
-                success = selenium_manager.update_single_day_selenium(target_date)
-            except Exception as se:
-                logger.error(f"❌ Selenium Fallback 爬蟲亦執行失敗 ({target_date.strftime('%Y-%m-%d')}): {se}")
+        if not self._is_selenium_available():
+            logger.warning(f"當前容器環境無可用 Chromium/ChromeDriver，安全略過 Selenium Fallback ({target_date.strftime('%Y-%m-%d')})。")
+            return False
 
-        return success
+        logger.info(f"正在啟動 Selenium 備份爬蟲進行 Fallback ({target_date.strftime('%Y-%m-%d')})...")
+        try:
+            selenium_manager = TPExInvestorSeleniumManager()
+            return selenium_manager.update_single_day_selenium(target_date)
+        except Exception as se:
+            logger.error(f"Selenium Fallback 爬蟲亦執行失敗 ({target_date.strftime('%Y-%m-%d')}): {se}")
+            return False
 
     def update_tpex_investor(self, days_back=10):
         """定時增量更新任務"""

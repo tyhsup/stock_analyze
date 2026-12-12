@@ -7,8 +7,10 @@
     <div class="col-12">
         <div class="d-flex justify-content-between align-items-center bg-white p-4 rounded shadow-sm border-0">
             <div>
-                <h2 class="display-6 fw-bold mb-1"><i class="bi bi-person-check text-primary me-2"></i>Institutional Investor Dashboard</h2>
-                <p class="text-muted mb-0">Analysis of daily buy/sell activity from Foreign, Trust, and Dealer institutions.</p>
+                <h2 class="display-6 fw-bold mb-1"><i class="bi bi-person-check text-primary me-2"></i>Institutional
+                    Investor Dashboard</h2>
+                <p class="text-muted mb-0">Analysis of daily buy/sell activity from Foreign, Trust, and Dealer
+                    institutions.</p>
             </div>
         </div>
     </div>
@@ -20,6 +22,7 @@
         background-color: white !important;
         color: var(--bs-secondary);
     }
+
     [data-bs-theme="dark"] .market-tab.nav-link:not(.active) {
         background-color: var(--card-bg) !important;
         color: var(--text-secondary) !important;
@@ -28,12 +31,14 @@
 </style>
 <ul class="nav nav-pills mb-4" id="market-tabs" role="tablist">
     <li class="nav-item" role="presentation">
-        <button class="nav-link active rounded-pill px-4 me-2 shadow-sm border market-tab" id="tw-tab" data-bs-toggle="pill" data-bs-target="#tw-content" type="button" role="tab" aria-selected="true">
+        <button class="nav-link active rounded-pill px-4 me-2 shadow-sm border market-tab" id="tw-tab"
+            data-bs-toggle="pill" data-bs-target="#tw-content" type="button" role="tab" aria-selected="true">
             <span class="fs-5">🇹🇼 Taiwan Market</span>
         </button>
     </li>
     <li class="nav-item" role="presentation">
-        <button class="nav-link rounded-pill px-4 shadow-sm border market-tab" id="us-tab" data-bs-toggle="pill" data-bs-target="#us-content" type="button" role="tab" aria-selected="false">
+        <button class="nav-link rounded-pill px-4 shadow-sm border market-tab" id="us-tab" data-bs-toggle="pill"
+            data-bs-target="#us-content" type="button" role="tab" aria-selected="false">
             <span class="fs-5">🇺🇸 USA Market</span>
         </button>
     </li>
@@ -42,147 +47,280 @@
 <div class="tab-content" id="market-tabs-content">
     <!-- Taiwan Content -->
     <div class="tab-pane fade show active" id="tw-content" role="tabpanel" aria-labelledby="tw-tab">
-        <div class="d-flex justify-content-end mb-3">
+        <div class="d-flex justify-content-end align-items-center gap-2 flex-wrap mb-3">
+            <span id="tw-chips-refresh-status" class="small text-muted me-1" style="display:none;"></span>
+            <button type="button" id="btn-refresh-tw-chips"
+                class="btn btn-sm btn-outline-primary rounded-pill px-3 shadow-sm fw-bold">
+                <i class="bi bi-arrow-repeat me-1"></i> 立即更新台股籌碼
+            </button>
             {% if buysell_json %}
-            <span class="badge bg-light text-dark border p-2 rounded-pill shadow-sm">
+            <span class="badge bg-light text-dark border p-2 rounded-pill shadow-sm" id="tw-latest-date-badge">
                 <i class="bi bi-calendar-event me-1 text-primary"></i> TW Latest Date: {{ buysell_json.latest_date }}
             </span>
             {% endif %}
         </div>
 
-{% if error %}
-<div class="alert alert-danger shadow-sm border-0 d-flex align-items-center" role="alert">
-    <i class="bi bi-exclamation-triangle-fill me-2 fs-4"></i>
-    <div>{{ error }}</div>
-</div>
-{% endif %}
-
-<!-- Sub Tabs for Taiwan Market -->
-<ul class="nav nav-tabs mb-4" id="tw-sub-tabs" role="tablist">
-    <li class="nav-item" role="presentation">
-        <button class="nav-link active fw-bold" id="tw-chips-tab" data-bs-toggle="tab" data-bs-target="#tw-chips-panel" type="button" role="tab" aria-controls="tw-chips-panel" aria-selected="true">
-            <i class="bi bi-bar-chart-steps me-1"></i> 籌碼買賣超
-        </button>
-    </li>
-    <li class="nav-item" role="presentation">
-        <button class="nav-link fw-bold" id="tw-deconstruct-tab" data-bs-toggle="tab" data-bs-target="#tw-deconstruct-panel" type="button" role="tab" aria-controls="tw-deconstruct-panel" aria-selected="false">
-            <i class="bi bi-diagram-3 me-1"></i> 籌碼解構與強弱手
-        </button>
-    </li>
-    <li class="nav-item" role="presentation">
-        <button class="nav-link fw-bold" id="tw-distribution-tab" data-bs-toggle="tab" data-bs-target="#tw-distribution-panel" type="button" role="tab" aria-controls="tw-distribution-panel" aria-selected="false">
-            <i class="bi bi-pie-chart me-1"></i> 集保大戶權分散
-        </button>
-    </li>
-    <li class="nav-item" role="presentation">
-        <button class="nav-link fw-bold" id="tw-divergence-tab" data-bs-toggle="tab" data-bs-target="#tw-divergence-panel" type="button" role="tab" aria-controls="tw-divergence-panel" aria-selected="false">
-            <i class="bi bi-lightning-charge me-1"></i> 外資散戶丟大戶接
-        </button>
-    </li>
-    <li class="nav-item" role="presentation">
-        <button class="nav-link fw-bold" id="tw-branches-tab" data-bs-toggle="tab" data-bs-target="#tw-branches-panel" type="button" role="tab" aria-controls="tw-branches-panel" aria-selected="false">
-            <i class="bi bi-building me-1"></i> 台股關鍵分點
-        </button>
-    </li>
-    <li class="nav-item" role="presentation">
-        <button class="nav-link fw-bold" id="tw-industry-tab" data-bs-toggle="tab" data-bs-target="#tw-industry-panel" type="button" role="tab" aria-controls="tw-industry-panel" aria-selected="false">
-            <i class="bi bi-grid-3x3-gap me-1"></i> 產業資金流向
-        </button>
-    </li>
-    <li class="nav-item" role="presentation">
-        <button class="nav-link fw-bold" id="tw-master-tab" data-bs-toggle="tab" data-bs-target="#tw-master-panel" type="button" role="tab" aria-controls="tw-master-panel" aria-selected="false">
-            <i class="bi bi-award me-1"></i> 大師選股
-        </button>
-    </li>
-</ul>
-
-
-<div class="tab-content" id="tw-sub-tabs-content">
-    <!-- Tab Panel 1: 籌碼買賣超 -->
-    <div class="tab-pane fade show active" id="tw-chips-panel" role="tabpanel" aria-labelledby="tw-chips-tab">
-        <!-- Section 1: Market Leaders & Laggards (Top 10 Buyers/Sellers) -->
-        <div class="row mb-4">
-            <div class="col-12 mb-4">
-                <div class="card border-0 shadow-sm">
-                    <div class="card-header bg-white border-0 py-3 d-flex align-items-center">
-                        <div class="bg-success bg-opacity-10 p-2 rounded me-3">
-                            <i class="bi bi-graph-up-arrow text-success fs-5"></i>
-                        </div>
-                        <h5 class="card-title fw-bold mb-0">Institutional Buy - Top 10 Buyers</h5>
-                    </div>
-                    <div class="card-body">
-                        <div id="top-buyers-chart" style="min-height: 500px;"></div>
-                        <div class="mt-3 small text-muted">Showing combined net buying volume from the 3 major institutions (TW Market).</div>
-                    </div>
-                </div>
-            </div>
-            <div class="col-12">
-                <div class="card border-0 shadow-sm">
-                    <div class="card-header bg-white border-0 py-3 d-flex align-items-center">
-                        <div class="bg-danger bg-opacity-10 p-2 rounded me-3">
-                            <i class="bi bi-graph-down-arrow text-danger fs-5"></i>
-                        </div>
-                        <h5 class="card-title fw-bold mb-0">Institutional Sell - Top 10 Sellers</h5>
-                    </div>
-                    <div class="card-body">
-                        <div id="top-sellers-chart" style="min-height: 500px;"></div>
-                        <div class="mt-3 small text-muted">Showing combined net selling volume from the 3 major institutions (TW Market).</div>
-                    </div>
-                </div>
-            </div>
+        {% if error %}
+        <div class="alert alert-danger shadow-sm border-0 d-flex align-items-center" role="alert">
+            <i class="bi bi-exclamation-triangle-fill me-2 fs-4"></i>
+            <div>{{ error }}</div>
         </div>
+        {% endif %}
 
-        <!-- Section 2: TOP 5 Institutional Chips - Last 5 Days (Individual Charts) -->
-        <div class="row mb-4">
-            <div class="col-12">
-                <div class="card border-0 shadow-sm">
-                    <div class="card-header bg-white border-0 py-3 d-flex align-items-center">
-                        <div class="bg-primary bg-opacity-10 p-2 rounded me-3">
-                            <i class="bi bi-layers-half text-primary fs-5"></i>
-                        </div>
-                        <h5 class="card-title fw-bold mb-0">TOP 5 Institutional Investor Activity - Last 5 Days</h5>
-                    </div>
-                    <div class="card-body">
-                        <div class="row" id="top-5-container">
-                            <!-- JavaScript will inject charts here -->
-                            <div class="col-12 text-center py-5" id="top-5-loader">
-                                <div class="spinner-border text-primary" role="status">
-                                    <span class="visually-hidden">Loading charts...</span>
+        <!-- Sub Tabs for Taiwan Market -->
+        <ul class="nav nav-tabs mb-4" id="tw-sub-tabs" role="tablist">
+            <li class="nav-item" role="presentation">
+                <button class="nav-link active fw-bold" id="tw-chips-tab" data-bs-toggle="tab"
+                    data-bs-target="#tw-chips-panel" type="button" role="tab" aria-controls="tw-chips-panel"
+                    aria-selected="true">
+                    <i class="bi bi-bar-chart-steps me-1"></i> 籌碼買賣超
+                </button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link fw-bold" id="tw-deconstruct-tab" data-bs-toggle="tab"
+                    data-bs-target="#tw-deconstruct-panel" type="button" role="tab" aria-controls="tw-deconstruct-panel"
+                    aria-selected="false">
+                    <i class="bi bi-diagram-3 me-1"></i> 籌碼解構與強弱手
+                </button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link fw-bold" id="tw-distribution-tab" data-bs-toggle="tab"
+                    data-bs-target="#tw-distribution-panel" type="button" role="tab"
+                    aria-controls="tw-distribution-panel" aria-selected="false">
+                    <i class="bi bi-pie-chart me-1"></i> 集保大戶權分散
+                </button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link fw-bold" id="tw-divergence-tab" data-bs-toggle="tab"
+                    data-bs-target="#tw-divergence-panel" type="button" role="tab" aria-controls="tw-divergence-panel"
+                    aria-selected="false">
+                    <i class="bi bi-lightning-charge me-1"></i> 外資散戶丟大戶接
+                </button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link fw-bold" id="tw-branches-tab" data-bs-toggle="tab"
+                    data-bs-target="#tw-branches-panel" type="button" role="tab" aria-controls="tw-branches-panel"
+                    aria-selected="false">
+                    <i class="bi bi-building me-1"></i> 台股關鍵分點
+                </button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link fw-bold" id="tw-industry-tab" data-bs-toggle="tab"
+                    data-bs-target="#tw-industry-panel" type="button" role="tab" aria-controls="tw-industry-panel"
+                    aria-selected="false">
+                    <i class="bi bi-grid-3x3-gap me-1"></i> 產業資金流向
+                </button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link fw-bold" id="tw-master-tab" data-bs-toggle="tab"
+                    data-bs-target="#tw-master-panel" type="button" role="tab" aria-controls="tw-master-panel"
+                    aria-selected="false">
+                    <i class="bi bi-award me-1"></i> 大師選股
+                </button>
+            </li>
+        </ul>
+
+
+        <div class="tab-content" id="tw-sub-tabs-content">
+            <!-- Tab Panel 1: 籌碼買賣超 -->
+            <div class="tab-pane fade show active" id="tw-chips-panel" role="tabpanel" aria-labelledby="tw-chips-tab">
+                <!-- Section 1: Market Leaders & Laggards (Top 10 Buyers/Sellers) -->
+                <div class="row mb-4">
+                    <div class="col-12 mb-4">
+                        <div class="card border-0 shadow-sm">
+                            <div class="card-header bg-white border-0 py-3 d-flex align-items-center">
+                                <div class="bg-success bg-opacity-10 p-2 rounded me-3">
+                                    <i class="bi bi-graph-up-arrow text-success fs-5"></i>
                                 </div>
-                                <p class="mt-2 text-muted">Generating per-stock chip analysis...</p>
+                                <h5 class="card-title fw-bold mb-0">Institutional Buy - Top 10 Buyers</h5>
+                            </div>
+                            <div class="card-body">
+                                <div id="top-buyers-chart" style="min-height: 500px;"></div>
+                                <div class="mt-3 small text-muted">Showing combined net buying volume from the 3 major
+                                    institutions (TW Market).</div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="col-12">
+                        <div class="card border-0 shadow-sm">
+                            <div class="card-header bg-white border-0 py-3 d-flex align-items-center">
+                                <div class="bg-danger bg-opacity-10 p-2 rounded me-3">
+                                    <i class="bi bi-graph-down-arrow text-danger fs-5"></i>
+                                </div>
+                                <h5 class="card-title fw-bold mb-0">Institutional Sell - Top 10 Sellers</h5>
+                            </div>
+                            <div class="card-body">
+                                <div id="top-sellers-chart" style="min-height: 500px;"></div>
+                                <div class="mt-3 small text-muted">Showing combined net selling volume from the 3 major
+                                    institutions (TW Market).</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Section 2: TOP 5 Institutional Chips - Last 5 Days (Individual Charts) -->
+                <div class="row mb-4">
+                    <div class="col-12">
+                        <div class="card border-0 shadow-sm">
+                            <div class="card-header bg-white border-0 py-3 d-flex align-items-center">
+                                <div class="bg-primary bg-opacity-10 p-2 rounded me-3">
+                                    <i class="bi bi-layers-half text-primary fs-5"></i>
+                                </div>
+                                <h5 class="card-title fw-bold mb-0">TOP 5 Institutional Investor Activity - Last 5 Days
+                                </h5>
+                            </div>
+                            <div class="card-body">
+                                <div class="row" id="top-5-container">
+                                    <!-- JavaScript will inject charts here -->
+                                    <div class="col-12 text-center py-5" id="top-5-loader">
+                                        <div class="spinner-border text-primary" role="status">
+                                            <span class="visually-hidden">Loading charts...</span>
+                                        </div>
+                                        <p class="mt-2 text-muted">Generating per-stock chip analysis...</p>
+                                    </div>
+                                </div>
                             </div>
                         </div>
                     </div>
                 </div>
             </div>
-        </div>
-    </div>
 
-    <!-- Tab Panel 2: 籌碼解構與強弱手 -->
+            <!-- Tab Panel 2: 籌碼解構與強弱手 -->
 
 
-    <div class="tab-pane fade" id="tw-deconstruct-panel" role="tabpanel" aria-labelledby="tw-deconstruct-tab">
-        <div class="row mb-4">
-            <div class="col-md-6 mb-4 mb-md-0">
-                <div class="card border-0 shadow-sm h-100">
-                    <div class="card-header bg-success text-white py-3">
-                        <h5 class="card-title fw-bold mb-0"><i class="bi bi-shield-check me-2"></i>強勢手（外資/投信/大戶）籌碼流入榜</h5>
-                        <small class="opacity-75">法人連買 2 天以上 + 散戶融資退場，籌碼高度集中</small>
+            <div class="tab-pane fade" id="tw-deconstruct-panel" role="tabpanel" aria-labelledby="tw-deconstruct-tab">
+                <div class="row mb-4">
+                    <div class="col-md-6 mb-4 mb-md-0">
+                        <div class="card border-0 shadow-sm h-100">
+                            <div class="card-header bg-success text-white py-3">
+                                <h5 class="card-title fw-bold mb-0"><i
+                                        class="bi bi-shield-check me-2"></i>強勢手（外資/投信/大戶）籌碼流入榜</h5>
+                                <small class="opacity-75">法人連買 2 天以上 + 散戶融資退場，籌碼高度集中</small>
+                            </div>
+                            <div class="card-body p-0">
+                                <div class="table-responsive">
+                                    <table class="table table-hover align-middle mb-0" id="table-strong-hands">
+                                        <thead class="table-light">
+                                            <tr>
+                                                <th>股票代碼/名稱</th>
+                                                <th>股價</th>
+                                                <th>連買天數</th>
+                                                <th>融資變動</th>
+                                                <th>淨流入(百萬)</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            <tr>
+                                                <td colspan="5" class="text-center py-4 text-muted">
+                                                    <div class="spinner-border spinner-border-sm text-primary me-2">
+                                                    </div>載入強勢手資料中...
+                                                </td>
+                                            </tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="col-md-6">
+                        <div class="card border-0 shadow-sm h-100">
+                            <div class="card-header bg-danger text-white py-3">
+                                <h5 class="card-title fw-bold mb-0"><i
+                                        class="bi bi-exclamation-triangle-fill me-2"></i>弱勢手 / 主力誘多高風險告警</h5>
+                                <small class="opacity-75">主力倒貨 + 散戶融資暴增追高，籌碼發散風險極高</small>
+                            </div>
+                            <div class="card-body p-0">
+                                <div class="table-responsive">
+                                    <table class="table table-hover align-middle mb-0" id="table-weak-hands">
+                                        <thead class="table-light">
+                                            <tr>
+                                                <th>股票代碼/名稱</th>
+                                                <th>股價</th>
+                                                <th>連賣天數</th>
+                                                <th>融資暴增</th>
+                                                <th>淨賣出(百萬)</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            <tr>
+                                                <td colspan="5" class="text-center py-4 text-muted">
+                                                    <div class="spinner-border spinner-border-sm text-danger me-2">
+                                                    </div>載入警示資料中...
+                                                </td>
+                                            </tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Tab Panel 3: 集保大戶權分散 -->
+            <div class="tab-pane fade" id="tw-distribution-panel" role="tabpanel" aria-labelledby="tw-distribution-tab">
+                <div class="card border-0 shadow-sm mb-4">
+                    <div class="card-body p-4 bg-light">
+                        <div class="row align-items-center g-3">
+                            <div class="col-md-6">
+                                <label class="form-label fw-bold"><i class="bi bi-search me-1 text-primary"></i>
+                                    查詢個股集保大戶分散表</label>
+                                <div class="input-group">
+                                    <input type="text" class="form-control" id="dist-ticker-input" value="2330"
+                                        placeholder="輸入台股代碼 (例: 2330, 2454)">
+                                    <button class="btn btn-primary fw-bold" type="button" id="btn-fetch-dist"><i
+                                            class="bi bi-search me-1"></i> 查詢分析</button>
+                                </div>
+                            </div>
+                            <div class="col-md-6 text-md-end">
+                                <span class="badge bg-primary fs-6 p-2 me-2" id="dist-consec-badge">大戶連續集中: -- 週</span>
+                                <span class="badge bg-success fs-6 p-2" id="dist-status-badge">籌碼狀態: 分析中...</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card border-0 shadow-sm">
+                    <div class="card-header bg-white border-0 py-3">
+                        <h5 class="card-title fw-bold mb-0"><i class="bi bi-graph-up text-primary me-2"></i>400張以上大戶 vs
+                            10張以下散戶持股比例 (近12週)</h5>
+                    </div>
+                    <div class="card-body">
+                        <div id="chart-shareholder-dist" style="min-height: 420px;"></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Tab Panel 4: 外資散戶丟大戶接 -->
+            <div class="tab-pane fade" id="tw-divergence-panel" role="tabpanel" aria-labelledby="tw-divergence-tab">
+                <div class="card border-0 shadow-sm mb-4">
+                    <div class="card-header bg-primary text-white py-3">
+                        <h5 class="card-title fw-bold mb-0"><i class="bi bi-lightning-charge-fill me-2"></i>外資散戶丟、大戶接
+                            (籌碼分歧洗盤飆股器)</h5>
+                        <small class="opacity-75">外資機械性賣出、散戶融資退場，但公司大戶與內資默默吸籌</small>
                     </div>
                     <div class="card-body p-0">
                         <div class="table-responsive">
-                            <table class="table table-hover align-middle mb-0" id="table-strong-hands">
+                            <table class="table table-hover align-middle mb-0" id="table-divergence">
                                 <thead class="table-light">
                                     <tr>
                                         <th>股票代碼/名稱</th>
-                                        <th>股價</th>
-                                        <th>連買天數</th>
-                                        <th>融資變動</th>
-                                        <th>淨流入(百萬)</th>
+                                        <th>最新股價</th>
+                                        <th>外資賣超(百萬)</th>
+                                        <th>集保大戶增加</th>
+                                        <th>散戶融資減少</th>
+                                        <th>產業別</th>
+                                        <th>訊號標籤</th>
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    <tr><td colspan="5" class="text-center py-4 text-muted"><div class="spinner-border spinner-border-sm text-primary me-2"></div>載入強勢手資料中...</td></tr>
+                                    <tr>
+                                        <td colspan="7" class="text-center py-4 text-muted">
+                                            <div class="spinner-border spinner-border-sm text-primary me-2"></div>
+                                            篩選籌碼分歧個股中...
+                                        </td>
+                                    </tr>
                                 </tbody>
                             </table>
                         </div>
@@ -190,241 +328,251 @@
                 </div>
             </div>
 
-            <div class="col-md-6">
-                <div class="card border-0 shadow-sm h-100">
-                    <div class="card-header bg-danger text-white py-3">
-                        <h5 class="card-title fw-bold mb-0"><i class="bi bi-exclamation-triangle-fill me-2"></i>弱勢手 / 主力誘多高風險告警</h5>
-                        <small class="opacity-75">主力倒貨 + 散戶融資暴增追高，籌碼發散風險極高</small>
-                    </div>
-                    <div class="card-body p-0">
-                        <div class="table-responsive">
-                            <table class="table table-hover align-middle mb-0" id="table-weak-hands">
-                                <thead class="table-light">
-                                    <tr>
-                                        <th>股票代碼/名稱</th>
-                                        <th>股價</th>
-                                        <th>連賣天數</th>
-                                        <th>融資暴增</th>
-                                        <th>淨賣出(百萬)</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    <tr><td colspan="5" class="text-center py-4 text-muted"><div class="spinner-border spinner-border-sm text-danger me-2"></div>載入警示資料中...</td></tr>
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Tab Panel 3: 集保大戶權分散 -->
-    <div class="tab-pane fade" id="tw-distribution-panel" role="tabpanel" aria-labelledby="tw-distribution-tab">
-        <div class="card border-0 shadow-sm mb-4">
-            <div class="card-body p-4 bg-light">
-                <div class="row align-items-center g-3">
-                    <div class="col-md-6">
-                        <label class="form-label fw-bold"><i class="bi bi-search me-1 text-primary"></i> 查詢個股集保大戶分散表</label>
-                        <div class="input-group">
-                            <input type="text" class="form-control" id="dist-ticker-input" value="2330" placeholder="輸入台股代碼 (例: 2330, 2454)">
-                            <button class="btn btn-primary fw-bold" type="button" id="btn-fetch-dist"><i class="bi bi-search me-1"></i> 查詢分析</button>
-                        </div>
-                    </div>
-                    <div class="col-md-6 text-md-end">
-                        <span class="badge bg-primary fs-6 p-2 me-2" id="dist-consec-badge">大戶連續集中: -- 週</span>
-                        <span class="badge bg-success fs-6 p-2" id="dist-status-badge">籌碼狀態: 分析中...</span>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <div class="card border-0 shadow-sm">
-            <div class="card-header bg-white border-0 py-3">
-                <h5 class="card-title fw-bold mb-0"><i class="bi bi-graph-up text-primary me-2"></i>400張以上大戶 vs 10張以下散戶持股比例 (近12週)</h5>
-            </div>
-            <div class="card-body">
-                <div id="chart-shareholder-dist" style="min-height: 420px;"></div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Tab Panel 4: 外資散戶丟大戶接 -->
-    <div class="tab-pane fade" id="tw-divergence-panel" role="tabpanel" aria-labelledby="tw-divergence-tab">
-        <div class="card border-0 shadow-sm mb-4">
-            <div class="card-header bg-primary text-white py-3">
-                <h5 class="card-title fw-bold mb-0"><i class="bi bi-lightning-charge-fill me-2"></i>外資散戶丟、大戶接 (籌碼分歧洗盤飆股器)</h5>
-                <small class="opacity-75">外資機械性賣出、散戶融資退場，但公司大戶與內資默默吸籌</small>
-            </div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="table table-hover align-middle mb-0" id="table-divergence">
-                        <thead class="table-light">
-                            <tr>
-                                <th>股票代碼/名稱</th>
-                                <th>最新股價</th>
-                                <th>外資賣超(百萬)</th>
-                                <th>集保大戶增加</th>
-                                <th>散戶融資減少</th>
-                                <th>產業別</th>
-                                <th>訊號標籤</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <tr><td colspan="7" class="text-center py-4 text-muted"><div class="spinner-border spinner-border-sm text-primary me-2"></div>篩選籌碼分歧個股中...</td></tr>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Tab Panel 5: 台股關鍵分點 -->
-    <div class="tab-pane fade" id="tw-branches-panel" role="tabpanel" aria-labelledby="tw-branches-tab">
-        <div class="card border-0 shadow-sm mb-4">
-            <div class="card-body p-4 bg-light">
-                <div class="row align-items-center g-3">
-                    <div class="col-md-6">
-                        <label class="form-label fw-bold"><i class="bi bi-building me-1 text-primary"></i> 查詢個股主力券商分點</label>
-                        <div class="input-group">
-                            <input type="text" class="form-control" id="branch-ticker-input" value="2330" placeholder="輸入台股代碼 (例: 2330)">
-                            <button class="btn btn-primary fw-bold" type="button" id="btn-fetch-branches"><i class="bi bi-search me-1"></i> 查詢主力分點</button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <div class="row">
-            <div class="col-lg-7 mb-4 mb-lg-0">
-                <div class="card border-0 shadow-sm h-100">
-                    <div class="card-header bg-white border-0 py-3">
-                        <h5 class="card-title fw-bold mb-0"><i class="bi bi-bar-chart-line text-primary me-2"></i>TOP 10 主力買賣超券商分點排行</h5>
-                    </div>
-                    <div class="card-body">
-                        <div id="chart-key-branches" style="min-height: 400px;"></div>
-                    </div>
-                </div>
-            </div>
-            <div class="col-lg-5">
-                <div class="card border-0 shadow-sm h-100">
-                    <div class="card-header bg-white border-0 py-3">
-                        <h5 class="card-title fw-bold mb-0"><i class="bi bi-tags text-primary me-2"></i>主力分點操作特性與跟車價差</h5>
-                    </div>
-                    <div class="card-body p-0">
-                        <div class="list-group list-group-flush" id="list-branch-details">
-                            <div class="p-4 text-center text-muted"><div class="spinner-border spinner-border-sm text-primary me-2"></div>載入分點明細中...</div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </div>
-
-
-    <!-- Tab Panel 2: 產業資金流向 -->
-    <div class="tab-pane fade" id="tw-industry-panel" role="tabpanel" aria-labelledby="tw-industry-tab">
-        <!-- Control Bar -->
-        <div class="row mb-4">
-            <div class="col-12">
-                <div class="card border-0 shadow-sm p-4 bg-light">
-                    <div class="row align-items-center g-3">
-                        <div class="col-md-4">
-                            <label class="form-label fw-bold mb-2"><i class="bi bi-calendar-range me-1 text-primary"></i> 分析天數</label>
-                            <div class="btn-group w-100" role="group" id="days-btn-group">
-                                <button type="button" class="btn btn-outline-primary" data-days="1">1 天</button>
-                                <button type="button" class="btn btn-outline-primary" data-days="5">5 天</button>
-                                <button type="button" class="btn btn-outline-primary active" data-days="10">10 天</button>
+            <!-- Tab Panel 5: 台股關鍵分點 -->
+            <div class="tab-pane fade" id="tw-branches-panel" role="tabpanel" aria-labelledby="tw-branches-tab">
+                <div class="card border-0 shadow-sm mb-4">
+                    <div class="card-body p-4 bg-light">
+                        <div class="row align-items-center g-3">
+                            <div class="col-md-8">
+                                <label class="form-label fw-bold"><i class="bi bi-building me-1 text-primary"></i>
+                                    查詢個股主力券商分點</label>
+                                <div class="input-group">
+                                    <input type="text" class="form-control" id="branch-ticker-input" value="2330"
+                                        placeholder="輸入台股代碼 (例: 2330, 6488)">
+                                    <select class="form-select" id="branch-days-select" style="max-width: 120px;">
+                                        <option value="1" selected>近 1 日</option>
+                                        <option value="5">近 5 日</option>
+                                        <option value="10">近 10 日</option>
+                                        <option value="20">近 20 日</option>
+                                    </select>
+                                    <button class="btn btn-primary fw-bold" type="button" id="btn-fetch-branches"><i
+                                            class="bi bi-search me-1"></i> 查詢主力分點</button>
+                                </div>
+                            </div>
+                            <div class="col-md-4 text-md-end">
+                                <span class="badge bg-light text-dark border fs-6 p-2 me-1"
+                                    id="branch-report-date-badge">資料日: --</span>
+                                <span class="badge bg-primary fs-6 p-2" id="branch-price-badge">收盤價: --</span>
                             </div>
                         </div>
-                        <div class="col-md-8">
-                            <label class="form-label fw-bold mb-2"><i class="bi bi-sliders me-1 text-primary"></i> 籌碼評分模型權重調整</label>
-                            <div class="row g-2">
-                                <div class="col-sm-4">
-                                    <div class="small text-muted d-flex justify-content-between">
-                                        <span>法人力道:</span> <span id="w1-val" class="fw-bold">50%</span>
+                    </div>
+                </div>
+
+                <div class="row">
+                    <div class="col-lg-7 mb-4 mb-lg-0">
+                        <div class="card border-0 shadow-sm h-100">
+                            <div class="card-header bg-white border-0 py-3">
+                                <h5 class="card-title fw-bold mb-0"><i
+                                        class="bi bi-bar-chart-line text-primary me-2"></i>TOP 10 主力買賣超券商分點排行</h5>
+                            </div>
+                            <div class="card-body">
+                                <div id="chart-key-branches" style="min-height: 400px;"></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="col-lg-5">
+                        <div class="card border-0 shadow-sm h-100">
+                            <div class="card-header bg-white border-0 py-3">
+                                <h5 class="card-title fw-bold mb-0"><i
+                                        class="bi bi-tags text-primary me-2"></i>主力分點操作特性與跟車價差</h5>
+                            </div>
+                            <div class="card-body p-0">
+                                <div class="list-group list-group-flush" id="list-branch-details">
+                                    <div class="p-4 text-center text-muted">
+                                        <div class="spinner-border spinner-border-sm text-primary me-2"></div>載入分點明細中...
                                     </div>
-                                    <input type="range" class="form-range" id="w1-slider" min="0" max="100" value="50">
-                                </div>
-                                <div class="col-sm-4">
-                                    <div class="small text-muted d-flex justify-content-between">
-                                        <span>連續天數:</span> <span id="w2-val" class="fw-bold">30%</span>
-                                    </div>
-                                    <input type="range" class="form-range" id="w2-slider" min="0" max="100" value="30">
-                                </div>
-                                <div class="col-sm-4">
-                                    <div class="small text-muted d-flex justify-content-between">
-                                        <span>資券沉澱:</span> <span id="w3-val" class="fw-bold">20%</span>
-                                    </div>
-                                    <input type="range" class="form-range" id="w3-slider" min="0" max="100" value="20">
                                 </div>
                             </div>
                         </div>
                     </div>
-                    <div class="d-flex justify-content-end mt-3">
-                        <button type="button" class="btn btn-primary px-4 shadow-sm hover-scale rounded-pill fw-bold" id="btn-recalculate-flow">
-                            <i class="bi bi-arrow-repeat me-1"></i> 重新計算
-                        </button>
-                    </div>
                 </div>
             </div>
-        </div>
 
-        <!-- Heatmap Treemap -->
-        <div class="row mb-4">
-            <div class="col-12">
-                <div class="card border-0 shadow-sm position-relative">
-                    <div class="card-header bg-white border-0 py-3 d-flex align-items-center">
-                        <div class="bg-success bg-opacity-10 p-2 rounded me-3">
-                            <i class="bi bi-grid-3x3-gap text-success fs-5"></i>
-                        </div>
-                        <h5 class="card-title fw-bold mb-0">產業資金流向熱力圖</h5>
-                    </div>
-                    <div class="card-body position-relative">
-                        <div id="industry-flow-loader" class="position-absolute top-50 start-50 translate-middle text-center py-5 d-none" style="z-index: 10; background: rgba(255,255,255,0.8); width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; border-radius: 1rem;">
-                            <div class="spinner-border text-primary" role="status">
-                                <span class="visually-hidden">Loading data...</span>
+
+            <!-- Tab Panel 2: 產業資金流向 -->
+            <div class="tab-pane fade" id="tw-industry-panel" role="tabpanel" aria-labelledby="tw-industry-tab">
+                <!-- Control Bar -->
+                <div class="row mb-4">
+                    <div class="col-12">
+                        <div class="card border-0 shadow-sm p-4 bg-light">
+                            <div class="row align-items-center g-3">
+                                <div class="col-md-4">
+                                    <label class="form-label fw-bold mb-2"><i
+                                            class="bi bi-calendar-range me-1 text-primary"></i> 分析天數</label>
+                                    <div class="btn-group w-100" role="group" id="days-btn-group">
+                                        <button type="button" class="btn btn-outline-primary" data-days="1">1 天</button>
+                                        <button type="button" class="btn btn-outline-primary" data-days="5">5 天</button>
+                                        <button type="button" class="btn btn-outline-primary active" data-days="10">10
+                                            天</button>
+                                    </div>
+                                </div>
+                                <div class="col-md-8">
+                                    <label class="form-label fw-bold mb-2"><i
+                                            class="bi bi-sliders me-1 text-primary"></i> 籌碼評分模型權重調整</label>
+                                    <div class="row g-2">
+                                        <div class="col-sm-4">
+                                            <div class="small text-muted d-flex justify-content-between">
+                                                <span>法人力道:</span> <span id="w1-val" class="fw-bold">50%</span>
+                                            </div>
+                                            <input type="range" class="form-range" id="w1-slider" min="0" max="100"
+                                                value="50">
+                                        </div>
+                                        <div class="col-sm-4">
+                                            <div class="small text-muted d-flex justify-content-between">
+                                                <span>連續天數:</span> <span id="w2-val" class="fw-bold">30%</span>
+                                            </div>
+                                            <input type="range" class="form-range" id="w2-slider" min="0" max="100"
+                                                value="30">
+                                        </div>
+                                        <div class="col-sm-4">
+                                            <div class="small text-muted d-flex justify-content-between">
+                                                <span>資券沉澱:</span> <span id="w3-val" class="fw-bold">20%</span>
+                                            </div>
+                                            <input type="range" class="form-range" id="w3-slider" min="0" max="100"
+                                                value="20">
+                                        </div>
+                                    </div>
+                                </div>
                             </div>
-                            <p class="mt-2 text-muted fw-bold">計算產業籌碼與評分中...</p>
+                            <div class="d-flex justify-content-end mt-3">
+                                <button type="button"
+                                    class="btn btn-primary px-4 shadow-sm hover-scale rounded-pill fw-bold"
+                                    id="btn-recalculate-flow">
+                                    <i class="bi bi-arrow-repeat me-1"></i> 重新計算
+                                </button>
+                            </div>
                         </div>
-                        <div id="industry-treemap-chart" style="min-height: 500px;"></div>
-                        <div class="mt-3 small text-muted d-flex justify-content-between align-items-center flex-wrap">
-                            <span>提示：區塊面積代表「產業總成交值」，顏色深淺代表「三大法人淨流入金額」（紅買超/綠賣超/灰中性）</span>
-                            <span class="fw-bold"><i class="bi bi-info-circle text-primary"></i> 點擊產業區塊可展開下方個股排行</span>
+                    </div>
+                </div>
+
+                <!-- Heatmap Treemap -->
+                <div class="row mb-4">
+                    <div class="col-12">
+                        <div class="card border-0 shadow-sm position-relative">
+                            <div class="card-header bg-white border-0 py-3 d-flex align-items-center">
+                                <div class="bg-success bg-opacity-10 p-2 rounded me-3">
+                                    <i class="bi bi-grid-3x3-gap text-success fs-5"></i>
+                                </div>
+                                <h5 class="card-title fw-bold mb-0">產業資金流向熱力圖</h5>
+                            </div>
+                            <div class="card-body position-relative">
+                                <div id="industry-flow-loader"
+                                    class="position-absolute top-50 start-50 translate-middle text-center py-5 d-none"
+                                    style="z-index: 10; background: rgba(255,255,255,0.8); width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; border-radius: 1rem;">
+                                    <div class="spinner-border text-primary" role="status">
+                                        <span class="visually-hidden">Loading data...</span>
+                                    </div>
+                                    <p class="mt-2 text-muted fw-bold">計算產業籌碼與評分中...</p>
+                                </div>
+                                <div id="industry-treemap-chart" style="min-height: 500px;"></div>
+                                <div
+                                    class="mt-3 small text-muted d-flex justify-content-between align-items-center flex-wrap">
+                                    <span>提示：區塊面積代表「產業總成交值」，顏色深淺代表「三大法人淨流入金額」（紅買超/綠賣超/灰中性）</span>
+                                    <span class="fw-bold"><i class="bi bi-info-circle text-primary"></i>
+                                        點擊產業區塊可展開下方個股排行</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Top 10 Stocks Table Card -->
+                <div class="row d-none mb-4" id="top-stocks-row">
+                    <div class="col-12">
+                        <div class="card border-0 shadow-sm border-top border-4 border-primary">
+                            <div
+                                class="card-header bg-white border-0 py-3 d-flex justify-content-between align-items-center">
+                                <div class="d-flex align-items-center">
+                                    <div class="bg-warning bg-opacity-10 p-2 rounded me-3">
+                                        <i class="bi bi-trophy text-warning fs-5"></i>
+                                    </div>
+                                    <h5 class="card-title fw-bold mb-0" id="top-stocks-title">最受看好前 10 家公司</h5>
+                                </div>
+                                <span class="badge bg-primary rounded-pill px-3 py-2 fw-bold" id="top-stocks-badge">篩選出
+                                    10 檔個股</span>
+                            </div>
+                            <div class="card-body p-0">
+                                <div class="table-responsive">
+                                    <table class="table table-hover table-striped mb-0 align-middle">
+                                        <thead class="table-light">
+                                            <tr>
+                                                <th class="ps-4" style="width: 80px;">排名</th>
+                                                <th style="width: 120px;">代號</th>
+                                                <th>名稱</th>
+                                                <th style="width: 140px;">收盤價</th>
+                                                <th style="width: 220px;">三大法人買賣超 (千元)</th>
+                                                <th style="width: 160px;">連續買超天數</th>
+                                                <th class="pe-4 text-end" style="width: 150px;">綜合評分</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="top-stocks-tbody">
+                                            <!-- Injected dynamically by Javascript -->
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
                         </div>
                     </div>
                 </div>
             </div>
-        </div>
 
-        <!-- Top 10 Stocks Table Card -->
-        <div class="row d-none mb-4" id="top-stocks-row">
-            <div class="col-12">
-                <div class="card border-0 shadow-sm border-top border-4 border-primary">
-                    <div class="card-header bg-white border-0 py-3 d-flex justify-content-between align-items-center">
+            <!-- Tab Panel 3: 大師選股 -->
+            <div class="tab-pane fade" id="tw-master-panel" role="tabpanel" aria-labelledby="tw-master-tab">
+                <div class="card border-0 shadow-sm mb-4">
+                    <div
+                        class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
                         <div class="d-flex align-items-center">
-                            <div class="bg-warning bg-opacity-10 p-2 rounded me-3">
-                                <i class="bi bi-trophy text-warning fs-5"></i>
+                            <div class="bg-primary bg-opacity-10 p-2 rounded me-3">
+                                <i class="bi bi-award text-primary fs-5"></i>
                             </div>
-                            <h5 class="card-title fw-bold mb-0" id="top-stocks-title">最受看好前 10 家公司</h5>
+                            <div>
+                                <h5 class="card-title fw-bold mb-0" id="tw-master-title">大師選股 - 巴菲特價值投資法則 (台股)</h5>
+                                <small class="text-muted" id="tw-master-desc">篩選標準：ROE &ge; 15% | 營業毛利率 &ge; 30% | 負債比率
+                                    &le; 50% | 淨利正成長</small>
+                            </div>
                         </div>
-                        <span class="badge bg-primary rounded-pill px-3 py-2 fw-bold" id="top-stocks-badge">篩選出 10 檔個股</span>
+                        <div class="d-flex align-items-center gap-2 flex-wrap">
+                            <label for="tw-master-select" class="form-label mb-0 small fw-bold text-muted">選擇流派:</label>
+                            <select id="tw-master-select" class="form-select form-select-sm rounded-pill px-3"
+                                style="width: 220px;">
+                                <option value="buffett" selected>巴菲特 (價值投資)</option>
+                                <option value="lynch">彼得·林區 (合理成長)</option>
+                                <option value="oneil">威廉·歐尼爾 (CANSLIM)</option>
+                            </select>
+                            <label for="tw-master-industry-select"
+                                class="form-label mb-0 small fw-bold text-muted ms-2">選擇產業:</label>
+                            <select id="tw-master-industry-select" class="form-select form-select-sm rounded-pill px-3"
+                                style="width: 180px;">
+                                <option value="all" selected>All (全部產業)</option>
+                            </select>
+                            <button class="btn btn-sm btn-outline-primary rounded-pill px-3 shadow-sm hover-scale ms-2"
+                                id="btn-refresh-tw-master">
+                                <i class="bi bi-arrow-repeat me-1"></i> 強制重新計算
+                            </button>
+                        </div>
                     </div>
                     <div class="card-body p-0">
-                        <div class="table-responsive">
+                        <div id="tw-master-loader" class="text-center py-5">
+                            <div class="spinner-border text-primary" role="status"></div>
+                            <p class="mt-2 text-muted fw-bold">正在分析台股基本面數據並進行評分篩選...</p>
+                        </div>
+                        <div class="table-responsive" id="tw-master-table-wrap" style="display:none;">
                             <table class="table table-hover table-striped mb-0 align-middle">
                                 <thead class="table-light">
                                     <tr>
                                         <th class="ps-4" style="width: 80px;">排名</th>
                                         <th style="width: 120px;">代號</th>
                                         <th>名稱</th>
-                                        <th style="width: 140px;">收盤價</th>
-                                        <th style="width: 220px;">三大法人買賣超 (千元)</th>
-                                        <th style="width: 160px;">連續買超天數</th>
+                                        <th>產業別</th>
+                                        <th>最新收盤價</th>
+                                        <th id="th-tw-metrics-1">ROE</th>
+                                        <th id="th-tw-metrics-2">營業毛利率</th>
+                                        <th id="th-tw-metrics-3">負債比率</th>
+                                        <th id="th-tw-metrics-4">淨利成長率</th>
                                         <th class="pe-4 text-end" style="width: 150px;">綜合評分</th>
                                     </tr>
                                 </thead>
-                                <tbody id="top-stocks-tbody">
+                                <tbody id="tw-master-tbody">
                                     <!-- Injected dynamically by Javascript -->
                                 </tbody>
                             </table>
@@ -434,71 +582,17 @@
             </div>
         </div>
     </div>
-    
-    <!-- Tab Panel 3: 大師選股 -->
-    <div class="tab-pane fade" id="tw-master-panel" role="tabpanel" aria-labelledby="tw-master-tab">
-        <div class="card border-0 shadow-sm mb-4">
-            <div class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
-                <div class="d-flex align-items-center">
-                    <div class="bg-primary bg-opacity-10 p-2 rounded me-3">
-                        <i class="bi bi-award text-primary fs-5"></i>
-                    </div>
-                    <div>
-                        <h5 class="card-title fw-bold mb-0" id="tw-master-title">大師選股 - 巴菲特價值投資法則 (台股)</h5>
-                        <small class="text-muted" id="tw-master-desc">篩選標準：ROE &ge; 15% | 營業毛利率 &ge; 30% | 負債比率 &le; 50% | 淨利正成長</small>
-                    </div>
-                </div>
-                <div class="d-flex align-items-center gap-2 flex-wrap">
-                    <label for="tw-master-select" class="form-label mb-0 small fw-bold text-muted">選擇流派:</label>
-                    <select id="tw-master-select" class="form-select form-select-sm rounded-pill px-3" style="width: 220px;">
-                        <option value="buffett" selected>巴菲特 (價值投資)</option>
-                        <option value="lynch">彼得·林區 (合理成長)</option>
-                        <option value="oneil">威廉·歐尼爾 (CANSLIM)</option>
-                    </select>
-                    <label for="tw-master-industry-select" class="form-label mb-0 small fw-bold text-muted ms-2">選擇產業:</label>
-                    <select id="tw-master-industry-select" class="form-select form-select-sm rounded-pill px-3" style="width: 180px;">
-                        <option value="all" selected>All (全部產業)</option>
-                    </select>
-                    <button class="btn btn-sm btn-outline-primary rounded-pill px-3 shadow-sm hover-scale ms-2" id="btn-refresh-tw-master">
-                        <i class="bi bi-arrow-repeat me-1"></i> 強制重新計算
-                    </button>
-                </div>
-            </div>
-            <div class="card-body p-0">
-                <div id="tw-master-loader" class="text-center py-5">
-                    <div class="spinner-border text-primary" role="status"></div>
-                    <p class="mt-2 text-muted fw-bold">正在分析台股基本面數據並進行評分篩選...</p>
-                </div>
-                <div class="table-responsive" id="tw-master-table-wrap" style="display:none;">
-                    <table class="table table-hover table-striped mb-0 align-middle">
-                        <thead class="table-light">
-                            <tr>
-                                <th class="ps-4" style="width: 80px;">排名</th>
-                                <th style="width: 120px;">代號</th>
-                                <th>名稱</th>
-                                <th>產業別</th>
-                                <th>最新收盤價</th>
-                                <th id="th-tw-metrics-1">ROE</th>
-                                <th id="th-tw-metrics-2">營業毛利率</th>
-                                <th id="th-tw-metrics-3">負債比率</th>
-                                <th id="th-tw-metrics-4">淨利成長率</th>
-                                <th class="pe-4 text-end" style="width: 150px;">綜合評分</th>
-                            </tr>
-                        </thead>
-                        <tbody id="tw-master-tbody">
-                            <!-- Injected dynamically by Javascript -->
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-</div>
 
     <!-- USA Content -->
 
     <div class="tab-pane fade" id="us-content" role="tabpanel" aria-labelledby="us-tab">
+        <div class="d-flex justify-content-end align-items-center gap-2 flex-wrap mb-3">
+            <span id="us-chips-refresh-status" class="small text-muted me-1" style="display:none;"></span>
+            <button type="button" id="btn-refresh-us-chips"
+                class="btn btn-sm btn-outline-primary rounded-pill px-3 shadow-sm fw-bold">
+                <i class="bi bi-arrow-repeat me-1"></i> 立即更新美股籌碼
+            </button>
+        </div>
         {% if error and "US chip data" in error %}
         <div class="alert alert-danger shadow-sm border-0 d-flex align-items-center mb-3" role="alert">
             <i class="bi bi-exclamation-triangle-fill me-2 fs-4"></i>
@@ -509,32 +603,38 @@
         <!-- USA Sub Tabs -->
         <ul class="nav nav-tabs mb-4" id="us-sub-tabs" role="tablist">
             <li class="nav-item" role="presentation">
-                <button class="nav-link active fw-bold" id="us-holders-tab" data-bs-toggle="tab" data-bs-target="#us-holders-panel" type="button" role="tab" aria-selected="true">
+                <button class="nav-link active fw-bold" id="us-holders-tab" data-bs-toggle="tab"
+                    data-bs-target="#us-holders-panel" type="button" role="tab" aria-selected="true">
                     <i class="bi bi-bar-chart me-1"></i> Institutional Holders
                 </button>
             </li>
             <li class="nav-item" role="presentation">
-                <button class="nav-link fw-bold" id="us-13f-tab" data-bs-toggle="tab" data-bs-target="#us-13f-panel" type="button" role="tab" aria-selected="false">
+                <button class="nav-link fw-bold" id="us-13f-tab" data-bs-toggle="tab" data-bs-target="#us-13f-panel"
+                    type="button" role="tab" aria-selected="false">
                     <i class="bi bi-building me-1"></i> SEC 13F Holdings
                 </button>
             </li>
             <li class="nav-item" role="presentation">
-                <button class="nav-link fw-bold" id="us-insider-tab" data-bs-toggle="tab" data-bs-target="#us-insider-panel" type="button" role="tab" aria-selected="false">
+                <button class="nav-link fw-bold" id="us-insider-tab" data-bs-toggle="tab"
+                    data-bs-target="#us-insider-panel" type="button" role="tab" aria-selected="false">
                     <i class="bi bi-person-badge me-1"></i> Insider Trades
                 </button>
             </li>
             <li class="nav-item" role="presentation">
-                <button class="nav-link fw-bold" id="us-financial-tab" data-bs-toggle="tab" data-bs-target="#us-financial-panel" type="button" role="tab" aria-selected="false">
+                <button class="nav-link fw-bold" id="us-financial-tab" data-bs-toggle="tab"
+                    data-bs-target="#us-financial-panel" type="button" role="tab" aria-selected="false">
                     <i class="bi bi-file-earmark-spreadsheet me-1"></i> Financial Data
                 </button>
             </li>
             <li class="nav-item" role="presentation">
-                <button class="nav-link fw-bold" id="us-moneyflow-tab" data-bs-toggle="tab" data-bs-target="#us-moneyflow-panel" type="button" role="tab" aria-selected="false">
+                <button class="nav-link fw-bold" id="us-moneyflow-tab" data-bs-toggle="tab"
+                    data-bs-target="#us-moneyflow-panel" type="button" role="tab" aria-selected="false">
                     <i class="bi bi-grid-3x3-gap-fill me-1"></i> US Money Flow Heatmap
                 </button>
             </li>
             <li class="nav-item" role="presentation">
-                <button class="nav-link fw-bold" id="us-master-tab" data-bs-toggle="tab" data-bs-target="#us-master-panel" type="button" role="tab" aria-selected="false">
+                <button class="nav-link fw-bold" id="us-master-tab" data-bs-toggle="tab"
+                    data-bs-target="#us-master-panel" type="button" role="tab" aria-selected="false">
                     <i class="bi bi-award me-1"></i> 大師選股
                 </button>
             </li>
@@ -543,14 +643,18 @@
         <div class="tab-content" id="us-sub-tabs-content">
 
             <!-- Sub Tab 1: Institutional Holders (existing content preserved) -->
-            <div class="tab-pane fade show active" id="us-holders-panel" role="tabpanel" aria-labelledby="us-holders-tab">
+            <div class="tab-pane fade show active" id="us-holders-panel" role="tabpanel"
+                aria-labelledby="us-holders-tab">
                 <!-- Ticker Selector for Holders -->
                 <div class="d-flex align-items-center bg-white p-3 mb-3 rounded shadow-sm gap-2 flex-wrap">
                     <label for="sec-ticker-select-holders" class="fw-bold text-nowrap mb-0">
                         <i class="bi bi-search text-primary me-1"></i>SEC Ticker:
                     </label>
-                    <input type="text" id="sec-ticker-search-holders" class="form-control form-control-sm sec-ticker-search-input" placeholder="Search..." style="width: 120px;">
-                    <select id="sec-ticker-select-holders" class="form-select form-select-sm sec-ticker-select-dropdown" style="min-width: 200px;">
+                    <input type="text" id="sec-ticker-search-holders"
+                        class="form-control form-control-sm sec-ticker-search-input" placeholder="Search..."
+                        style="width: 120px;">
+                    <select id="sec-ticker-select-holders" class="form-select form-select-sm sec-ticker-select-dropdown"
+                        style="min-width: 200px;">
                         <option value="AAPL" selected>AAPL - Apple</option>
                         <option value="MSFT">MSFT - Microsoft</option>
                         <option value="NVDA">NVDA - Nvidia</option>
@@ -559,10 +663,12 @@
                         <option value="META">META - Meta</option>
                         <option value="GOOGL">GOOGL - Google</option>
                     </select>
-                    <button id="btn-load-more-tickers-holders" class="btn btn-outline-secondary btn-sm rounded-pill px-3 btn-load-tickers-class">
+                    <button id="btn-load-more-tickers-holders"
+                        class="btn btn-outline-secondary btn-sm rounded-pill px-3 btn-load-tickers-class">
                         <i class="bi bi-list-ul me-1"></i> Load Full List
                     </button>
-                    <button id="btn-generate-holders" class="btn btn-primary btn-sm rounded-pill px-3 shadow-sm hover-scale ms-2">
+                    <button id="btn-generate-holders"
+                        class="btn btn-primary btn-sm rounded-pill px-3 shadow-sm hover-scale ms-2">
                         <i class="bi bi-play-fill me-1"></i>確認
                     </button>
                 </div>
@@ -580,7 +686,8 @@
             <!-- Sub Tab 2: SEC 13F Holdings -->
             <div class="tab-pane fade" id="us-13f-panel" role="tabpanel" aria-labelledby="us-13f-tab">
                 <div class="card border-0 shadow-sm">
-                    <div class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
+                    <div
+                        class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
                         <div class="d-flex align-items-center">
                             <div class="bg-primary bg-opacity-10 p-2 rounded me-3">
                                 <i class="bi bi-building text-primary fs-5"></i>
@@ -590,29 +697,32 @@
                                 <small class="text-muted" id="sec-13f-period">SEC official filings</small>
                             </div>
                         </div>
-                        
+
                         <div class="d-flex align-items-center gap-3 flex-wrap">
                             <!-- Institution Dropdown Selector -->
                             <div class="d-flex align-items-center gap-2">
-                                <label for="chipsInstitutionSelector" class="form-label mb-0 small fw-bold text-muted text-nowrap">選擇投資機構:</label>
-                                <select id="chipsInstitutionSelector" class="form-select form-select-sm" style="min-width: 250px;">
+                                <label for="chipsInstitutionSelector"
+                                    class="form-label mb-0 small fw-bold text-muted text-nowrap">選擇投資機構:</label>
+                                <select id="chipsInstitutionSelector" class="form-select form-select-sm"
+                                    style="min-width: 250px;">
                                     {% for cik, inst in known_institutions.items %}
-                                        <option value="{{ cik }}" {% if current_cik == cik %}selected{% endif %}>{{ inst.name_zh }}</option>
+                                    <option value="{{ cik }}" {% if current_cik and cik and current_cik == cik %}selected{% endif %}>{{ inst.name_zh }}</option>
                                     {% endfor %}
                                 </select>
                             </div>
-                            
+
                             <!-- Sync 13F Button -->
                             <div class="d-flex align-items-center gap-2">
                                 <div class="sec-sync-status-class me-2 small text-muted" style="display:none;">
                                     <div class="spinner-border spinner-border-sm text-primary me-1" role="status"></div>
                                     <span class="sec-sync-text-class">Syncing...</span>
                                 </div>
-                                <button id="btn-sync-13f" class="btn btn-sm btn-outline-primary rounded-pill px-3 shadow-sm hover-scale">
+                                <button id="btn-sync-13f"
+                                    class="btn btn-sm btn-outline-primary rounded-pill px-3 shadow-sm hover-scale">
                                     <i class="bi bi-cloud-download me-1"></i> Sync 13F
                                 </button>
                             </div>
-                            
+
                             <span class="badge bg-primary rounded-pill px-3 py-2" id="sec-13f-count">0 records</span>
                         </div>
                     </div>
@@ -623,9 +733,11 @@
                         </div>
                         <div id="sec-13f-empty" class="text-center py-5" style="display:none;">
                             <i class="bi bi-inbox text-secondary display-4"></i>
-                            <p class="mt-3 text-muted">No 13F data found for this institution.<br>Click "Sync 13F" to fetch from SEC EDGAR.</p>
+                            <p class="mt-3 text-muted">No 13F data found for this institution.<br>Click "Sync 13F" to
+                                fetch from SEC EDGAR.</p>
                         </div>
-                        <div class="table-responsive" id="sec-13f-table-wrap" style="display:none; max-height: 600px; overflow-y: auto;">
+                        <div class="table-responsive" id="sec-13f-table-wrap"
+                            style="display:none; max-height: 600px; overflow-y: auto;">
                             <table class="table table-hover table-striped mb-0 align-middle">
                                 <thead class="table-light sticky-top">
                                     <tr>
@@ -649,7 +761,8 @@
             <!-- Sub Tab 3: Insider Trades -->
             <div class="tab-pane fade" id="us-insider-panel" role="tabpanel" aria-labelledby="us-insider-tab">
                 <div class="card border-0 shadow-sm">
-                    <div class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
+                    <div
+                        class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
                         <div class="d-flex align-items-center">
                             <div class="bg-warning bg-opacity-10 p-2 rounded me-3">
                                 <i class="bi bi-person-badge text-warning fs-5"></i>
@@ -659,13 +772,18 @@
                                 <small class="text-muted">Recent insider transactions</small>
                             </div>
                         </div>
-                        
+
                         <div class="d-flex align-items-center gap-3 flex-wrap">
                             <!-- Ticker Selector for Insider -->
                             <div class="d-flex align-items-center gap-2">
-                                <label for="sec-ticker-select-insider" class="form-label mb-0 small fw-bold text-muted text-nowrap">SEC Ticker:</label>
-                                <input type="text" id="sec-ticker-search-insider" class="form-control form-control-sm sec-ticker-search-input" placeholder="Search..." style="width: 100px;">
-                                <select id="sec-ticker-select-insider" class="form-select form-select-sm sec-ticker-select-dropdown" style="min-width: 150px;">
+                                <label for="sec-ticker-select-insider"
+                                    class="form-label mb-0 small fw-bold text-muted text-nowrap">SEC Ticker:</label>
+                                <input type="text" id="sec-ticker-search-insider"
+                                    class="form-control form-control-sm sec-ticker-search-input" placeholder="Search..."
+                                    style="width: 100px;">
+                                <select id="sec-ticker-select-insider"
+                                    class="form-select form-select-sm sec-ticker-select-dropdown"
+                                    style="min-width: 150px;">
                                     <option value="AAPL" selected>AAPL - Apple</option>
                                     <option value="MSFT">MSFT - Microsoft</option>
                                     <option value="NVDA">NVDA - Nvidia</option>
@@ -674,23 +792,27 @@
                                     <option value="META">META - Meta</option>
                                     <option value="GOOGL">GOOGL - Google</option>
                                 </select>
-                                <button id="btn-load-more-tickers-insider" class="btn btn-outline-secondary btn-sm rounded-pill px-2 btn-load-tickers-class" title="Load Full List">
+                                <button id="btn-load-more-tickers-insider"
+                                    class="btn btn-outline-secondary btn-sm rounded-pill px-2 btn-load-tickers-class"
+                                    title="Load Full List">
                                     <i class="bi bi-list-ul"></i>
                                 </button>
                             </div>
-                            
+
                             <!-- Sync Buttons & Status -->
                             <div class="d-flex align-items-center gap-2">
                                 <div class="sec-sync-status-class me-2 small text-muted" style="display:none;">
                                     <div class="spinner-border spinner-border-sm text-primary me-1" role="status"></div>
                                     <span class="sec-sync-text-class">Syncing...</span>
                                 </div>
-                                <button id="btn-sync-insider" class="btn btn-sm btn-outline-warning rounded-pill px-3 shadow-sm hover-scale btn-sync-insider-class">
+                                <button id="btn-sync-insider"
+                                    class="btn btn-sm btn-outline-warning rounded-pill px-3 shadow-sm hover-scale btn-sync-insider-class">
                                     <i class="bi bi-cloud-download me-1"></i> Sync Insider
                                 </button>
                             </div>
-                            
-                            <span class="badge bg-warning text-dark rounded-pill px-3 py-2" id="sec-insider-count">0 records</span>
+
+                            <span class="badge bg-warning text-dark rounded-pill px-3 py-2" id="sec-insider-count">0
+                                records</span>
                         </div>
                     </div>
                     <div class="card-body p-0">
@@ -700,9 +822,11 @@
                         </div>
                         <div id="sec-insider-empty" class="text-center py-5" style="display:none;">
                             <i class="bi bi-inbox text-secondary display-4"></i>
-                            <p class="mt-3 text-muted">No insider trades found.<br>Click "Sync Insider/Fin" to fetch from SEC EDGAR.</p>
+                            <p class="mt-3 text-muted">No insider trades found.<br>Click "Sync Insider/Fin" to fetch
+                                from SEC EDGAR.</p>
                         </div>
-                        <div class="table-responsive" id="sec-insider-table-wrap" style="display:none; max-height: 600px; overflow-y: auto;">
+                        <div class="table-responsive" id="sec-insider-table-wrap"
+                            style="display:none; max-height: 600px; overflow-y: auto;">
                             <table class="table table-hover table-striped mb-0 align-middle">
                                 <thead class="table-light sticky-top">
                                     <tr>
@@ -724,7 +848,8 @@
             <!-- Sub Tab 4: Financial Data (XBRL) -->
             <div class="tab-pane fade" id="us-financial-panel" role="tabpanel" aria-labelledby="us-financial-tab">
                 <div class="card border-0 shadow-sm">
-                    <div class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
+                    <div
+                        class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
                         <div class="d-flex align-items-center">
                             <div class="bg-success bg-opacity-10 p-2 rounded me-3">
                                 <i class="bi bi-file-earmark-spreadsheet text-success fs-5"></i>
@@ -734,13 +859,18 @@
                                 <small class="text-muted">Standardized financial concepts from SEC filings</small>
                             </div>
                         </div>
-                        
+
                         <div class="d-flex align-items-center gap-3 flex-wrap">
                             <!-- Ticker Selector for Financial -->
                             <div class="d-flex align-items-center gap-2">
-                                <label for="sec-ticker-select-financial" class="form-label mb-0 small fw-bold text-muted text-nowrap">SEC Ticker:</label>
-                                <input type="text" id="sec-ticker-search-financial" class="form-control form-control-sm sec-ticker-search-input" placeholder="Search..." style="width: 100px;">
-                                <select id="sec-ticker-select-financial" class="form-select form-select-sm sec-ticker-select-dropdown" style="min-width: 150px;">
+                                <label for="sec-ticker-select-financial"
+                                    class="form-label mb-0 small fw-bold text-muted text-nowrap">SEC Ticker:</label>
+                                <input type="text" id="sec-ticker-search-financial"
+                                    class="form-control form-control-sm sec-ticker-search-input" placeholder="Search..."
+                                    style="width: 100px;">
+                                <select id="sec-ticker-select-financial"
+                                    class="form-select form-select-sm sec-ticker-select-dropdown"
+                                    style="min-width: 150px;">
                                     <option value="AAPL" selected>AAPL - Apple</option>
                                     <option value="MSFT">MSFT - Microsoft</option>
                                     <option value="NVDA">NVDA - Nvidia</option>
@@ -749,22 +879,25 @@
                                     <option value="META">META - Meta</option>
                                     <option value="GOOGL">GOOGL - Google</option>
                                 </select>
-                                <button id="btn-load-more-tickers-financial" class="btn btn-outline-secondary btn-sm rounded-pill px-2 btn-load-tickers-class" title="Load Full List">
+                                <button id="btn-load-more-tickers-financial"
+                                    class="btn btn-outline-secondary btn-sm rounded-pill px-2 btn-load-tickers-class"
+                                    title="Load Full List">
                                     <i class="bi bi-list-ul"></i>
                                 </button>
                             </div>
-                            
+
                             <!-- Sync Buttons & Status -->
                             <div class="d-flex align-items-center gap-2">
                                 <div class="sec-sync-status-class me-2 small text-muted" style="display:none;">
                                     <div class="spinner-border spinner-border-sm text-primary me-1" role="status"></div>
                                     <span class="sec-sync-text-class">Syncing...</span>
                                 </div>
-                                <button id="btn-sync-financial" class="btn btn-sm btn-outline-success rounded-pill px-3 shadow-sm hover-scale btn-sync-financial-class">
+                                <button id="btn-sync-financial"
+                                    class="btn btn-sm btn-outline-success rounded-pill px-3 shadow-sm hover-scale btn-sync-financial-class">
                                     <i class="bi bi-cloud-download me-1"></i> Sync Fin
                                 </button>
                             </div>
-                            
+
                             <span class="badge bg-success rounded-pill px-3 py-2" id="sec-fin-count">0 records</span>
                         </div>
                     </div>
@@ -775,9 +908,11 @@
                         </div>
                         <div id="sec-fin-empty" class="text-center py-5" style="display:none;">
                             <i class="bi bi-inbox text-secondary display-4"></i>
-                            <p class="mt-3 text-muted">No financial data found.<br>Click "Sync Insider/Fin" to fetch XBRL data.</p>
+                            <p class="mt-3 text-muted">No financial data found.<br>Click "Sync Insider/Fin" to fetch
+                                XBRL data.</p>
                         </div>
-                        <div class="table-responsive" id="sec-fin-table-wrap" style="display:none; max-height: 600px; overflow-y: auto;">
+                        <div class="table-responsive" id="sec-fin-table-wrap"
+                            style="display:none; max-height: 600px; overflow-y: auto;">
                             <table class="table table-hover table-striped mb-0 align-middle">
                                 <thead class="table-light sticky-top">
                                     <tr>
@@ -797,27 +932,32 @@
             <!-- Sub Tab 5: US Money Flow Heatmap -->
             <div class="tab-pane fade" id="us-moneyflow-panel" role="tabpanel" aria-labelledby="us-moneyflow-tab">
                 <div class="card border-0 shadow-sm mb-4">
-                    <div class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
+                    <div
+                        class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
                         <div class="d-flex align-items-center">
                             <div class="bg-info bg-opacity-10 p-2 rounded me-3">
                                 <i class="bi bi-grid-3x3-gap-fill text-info fs-5"></i>
                             </div>
                             <div>
                                 <h5 class="card-title fw-bold mb-0">US Stock Money Flow Heatmap</h5>
-                                <small class="text-muted">Node size = Daily volume value (M USD), color = Net Flow Ratio % (CLV weighted)</small>
+                                <small class="text-muted">Node size = Daily volume value (M USD), color = Net Flow Ratio
+                                    % (CLV weighted)</small>
                             </div>
                         </div>
                         <!-- 天數與數量控制項 -->
                         <div class="d-flex align-items-center gap-2">
                             <label for="us-mf-days" class="form-label mb-0 small fw-bold text-muted">Days:</label>
-                            <select id="us-mf-days" class="form-select form-select-sm rounded-pill px-3" style="width: 90px;">
+                            <select id="us-mf-days" class="form-select form-select-sm rounded-pill px-3"
+                                style="width: 90px;">
                                 <option value="1">1 Day</option>
                                 <option value="5" selected>5 Days</option>
                                 <option value="10">10 Days</option>
                                 <option value="20">20 Days</option>
                             </select>
-                            <label for="us-mf-limit" class="form-label mb-0 small fw-bold text-muted ms-2">Limit:</label>
-                            <select id="us-mf-limit" class="form-select form-select-sm rounded-pill px-3" style="width: 100px;">
+                            <label for="us-mf-limit"
+                                class="form-label mb-0 small fw-bold text-muted ms-2">Limit:</label>
+                            <select id="us-mf-limit" class="form-select form-select-sm rounded-pill px-3"
+                                style="width: 100px;">
                                 <option value="10">Top 10</option>
                                 <option value="20" selected>Top 20</option>
                                 <option value="50">Top 50</option>
@@ -841,28 +981,34 @@
             <!-- Sub Tab 6: 大師選股 -->
             <div class="tab-pane fade" id="us-master-panel" role="tabpanel" aria-labelledby="us-master-tab">
                 <div class="card border-0 shadow-sm mb-4">
-                    <div class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
+                    <div
+                        class="card-header bg-white border-0 py-3 d-flex flex-wrap justify-content-between align-items-center gap-3">
                         <div class="d-flex align-items-center">
                             <div class="bg-primary bg-opacity-10 p-2 rounded me-3">
                                 <i class="bi bi-award text-primary fs-5"></i>
                             </div>
                             <div>
                                 <h5 class="card-title fw-bold mb-0" id="us-master-title">大師選股 - 巴菲特價值投資法則 (美股)</h5>
-                                <small class="text-muted" id="us-master-desc">篩選標準：ROE &ge; 15% | 營業毛利率 &ge; 30% | 負債比率 &le; 50% | 淨利正成長</small>
+                                <small class="text-muted" id="us-master-desc">篩選標準：ROE &ge; 15% | 營業毛利率 &ge; 30% | 負債比率
+                                    &le; 50% | 淨利正成長</small>
                             </div>
                         </div>
                         <div class="d-flex align-items-center gap-2 flex-wrap">
                             <label for="us-master-select" class="form-label mb-0 small fw-bold text-muted">選擇流派:</label>
-                            <select id="us-master-select" class="form-select form-select-sm rounded-pill px-3" style="width: 220px;">
+                            <select id="us-master-select" class="form-select form-select-sm rounded-pill px-3"
+                                style="width: 220px;">
                                 <option value="buffett" selected>巴菲特 (價值投資)</option>
                                 <option value="lynch">彼得·林區 (合理成長)</option>
                                 <option value="oneil">威廉·歐尼爾 (CANSLIM)</option>
                             </select>
-                            <label for="us-master-industry-select" class="form-label mb-0 small fw-bold text-muted ms-2">選擇產業:</label>
-                            <select id="us-master-industry-select" class="form-select form-select-sm rounded-pill px-3" style="width: 180px;">
+                            <label for="us-master-industry-select"
+                                class="form-label mb-0 small fw-bold text-muted ms-2">選擇產業:</label>
+                            <select id="us-master-industry-select" class="form-select form-select-sm rounded-pill px-3"
+                                style="width: 180px;">
                                 <option value="all" selected>All (全部產業)</option>
                             </select>
-                            <button class="btn btn-sm btn-outline-primary rounded-pill px-3 shadow-sm hover-scale ms-2" id="btn-refresh-us-master">
+                            <button class="btn btn-sm btn-outline-primary rounded-pill px-3 shadow-sm hover-scale ms-2"
+                                id="btn-refresh-us-master">
                                 <i class="bi bi-arrow-repeat me-1"></i> 強制重新計算
                             </button>
                         </div>
@@ -941,7 +1087,8 @@
     }
 
     /* Force ApexCharts menu text to be black */
-    .apexcharts-menu, .apexcharts-menu-item {
+    .apexcharts-menu,
+    .apexcharts-menu-item {
         color: #000000 !important;
     }
 
@@ -949,6 +1096,7 @@
     .clickable-stock-row:hover td {
         background-color: rgba(var(--bs-primary-rgb), 0.05) !important;
     }
+
     .clickable-stock-row.selected-row td {
         background-color: rgba(var(--bs-primary-rgb), 0.15) !important;
         border-left: 3px solid var(--bs-primary);
@@ -970,12 +1118,12 @@
                 usLoadingText.style.display = 'none';
             }
             usContainer.innerHTML = '';
-            
+
             if (!data) {
                 usContainer.innerHTML = '<div class="col-12 text-center py-4 text-muted">無該股票持股機構數據。</div>';
                 return;
             }
-            
+
             const col = document.createElement('div');
             col.className = 'col-lg-8 mx-auto mb-4';
             col.innerHTML = `
@@ -993,14 +1141,14 @@
                             </div>
                             <div class="col-6">
                                 <div class="text-muted">Top 10 Conc.</div>
-                                <div class="fw-bold">${((data.concentration[0].value / data.total_shares_held)*100).toFixed(1)}%</div>
+                                <div class="fw-bold">${((data.concentration[0].value / data.total_shares_held) * 100).toFixed(1)}%</div>
                             </div>
                         </div>
                     </div>
                 </div>
             `;
             usContainer.appendChild(col);
-            
+
             const options = {
                 series: [{ name: 'Shares', data: data.shares }],
                 chart: { type: 'bar', height: 400, toolbar: { show: false } },
@@ -1009,7 +1157,7 @@
                 yaxis: { labels: { style: { fontSize: '14px' } } },
                 colors: data.bar_colors,
                 legend: { show: false },
-                tooltip: { y: { formatter: val => (val/1000000).toFixed(1) + 'M shares' } },
+                tooltip: { y: { formatter: val => (val / 1000000).toFixed(1) + 'M shares' } },
                 theme: { mode: chartThemeMode }
             };
             new ApexCharts(document.querySelector("#us-chart-single"), options).render();
@@ -1128,23 +1276,23 @@
         const w1Val = document.getElementById('w1-val');
         const w2Val = document.getElementById('w2-val');
         const w3Val = document.getElementById('w3-val');
-        
+
         function updateSliderLabels() {
             w1Val.innerText = w1Slider.value + '%';
             w2Val.innerText = w2Slider.value + '%';
             w3Val.innerText = w3Slider.value + '%';
         }
-        
+
         if (w1Slider && w2Slider && w3Slider) {
             w1Slider.addEventListener('input', updateSliderLabels);
             w2Slider.addEventListener('input', updateSliderLabels);
             w3Slider.addEventListener('input', updateSliderLabels);
         }
-        
+
         let selectedDays = 10;
         const daysBtnGroup = document.getElementById('days-btn-group');
         if (daysBtnGroup) {
-            daysBtnGroup.addEventListener('click', function(e) {
+            daysBtnGroup.addEventListener('click', function (e) {
                 if (e.target.dataset.days) {
                     Array.from(daysBtnGroup.children).forEach(btn => btn.classList.remove('active'));
                     e.target.classList.add('active');
@@ -1152,28 +1300,28 @@
                 }
             });
         }
-        
+
         let treemapChart = null;
         let cachedTopStocks = {};
-        
+
         async function fetchIndustryFlow(days, w1, w2, w3) {
             const loader = document.getElementById('industry-flow-loader');
             if (loader) loader.classList.remove('d-none');
-            
+
             try {
                 const response = await fetch(`api/industry-flow/?days=${days}&w1=${w1}&w2=${w2}&w3=${w3}`);
                 const data = await response.json();
-                
+
                 if (loader) loader.classList.add('d-none');
-                
+
                 if (data.error) {
                     alert('Error calculating flow: ' + data.error);
                     return;
                 }
-                
+
                 cachedTopStocks = data.top_stocks;
                 renderTreemap(data.industries);
-                
+
                 // Select first industry by default if exists
                 if (data.industries && data.industries.length > 0) {
                     const sorted = [...data.industries].sort((a, b) => b.y - a.y);
@@ -1182,16 +1330,16 @@
                     const row = document.getElementById('top-stocks-row');
                     if (row) row.classList.add('d-none');
                 }
-                
+
             } catch (err) {
                 if (loader) loader.classList.add('d-none');
                 console.error('Fetch flow error:', err);
             }
         }
-        
+
         function renderTreemap(industries) {
             const sortedData = [...industries].sort((a, b) => b.y - a.y);
-            
+
             // Taiwan Standard: Red = Net Buy, Green = Net Sell, Gray = Neutral
             const colors = sortedData.map(d => {
                 const flow = d.net_flow;
@@ -1201,7 +1349,7 @@
                 else if (flow < -20000) return '#66bb6a';  // Light Green
                 else return '#9e9e9e';                     // Neutral Gray
             });
-            
+
             const options = {
                 series: [{
                     data: sortedData
@@ -1211,7 +1359,7 @@
                     height: 500,
                     toolbar: { show: false },
                     events: {
-                        click: function(event, chartContext, config) {
+                        click: function (event, chartContext, config) {
                             const dataPointIndex = config.dataPointIndex;
                             const seriesIndex = config.seriesIndex;
                             if (dataPointIndex !== undefined && dataPointIndex !== -1 && config.config) {
@@ -1231,7 +1379,7 @@
                 legend: { show: false },
                 theme: { mode: chartThemeMode },
                 tooltip: {
-                    custom: function({ series, seriesIndex, dataPointIndex, w }) {
+                    custom: function ({ series, seriesIndex, dataPointIndex, w }) {
                         const d = w.config.series[seriesIndex].data[dataPointIndex];
                         const flow = d.net_flow;
                         const flowText = flow >= 0 ? '+' + (flow / 1000).toFixed(1) + 'M' : (flow / 1000).toFixed(1) + 'M';
@@ -1246,7 +1394,7 @@
                     }
                 }
             };
-            
+
             const chartDiv = document.querySelector("#industry-treemap-chart");
             if (chartDiv) {
                 if (treemapChart) {
@@ -1256,21 +1404,21 @@
                 treemapChart.render();
             }
         }
-        
+
         function displayTopStocks(industryName) {
             const row = document.getElementById('top-stocks-row');
             const title = document.getElementById('top-stocks-title');
             const badge = document.getElementById('top-stocks-badge');
             const tbody = document.getElementById('top-stocks-tbody');
-            
+
             if (!row || !title || !badge || !tbody) return;
-            
+
             const stocks = cachedTopStocks[industryName] || [];
-            
+
             title.innerText = `${industryName} 最受看好前 10 家公司`;
             badge.innerText = `篩選出 ${stocks.length} 檔個股`;
             tbody.innerHTML = '';
-            
+
             if (stocks.length === 0) {
                 tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4 text-muted">該產業目前無符合多頭評分之個股</td></tr>';
             } else {
@@ -1278,7 +1426,7 @@
                     const flow = s.net_flow;
                     const flowText = flow >= 0 ? '+' + (flow / 1000).toFixed(1) + 'M' : (flow / 1000).toFixed(1) + 'M';
                     const flowClass = flow >= 0 ? 'text-danger fw-bold' : 'text-success fw-bold';
-                    
+
                     const tr = document.createElement('tr');
                     tr.innerHTML = `
                         <td class="ps-4 fw-bold text-muted">${s.rank}</td>
@@ -1292,11 +1440,11 @@
                     tbody.appendChild(tr);
                 });
             }
-            
+
             row.classList.remove('d-none');
             row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
-        
+
         // Sub-tab shown event to load industry flow
         let flowLoaded = false;
         const industryTabBtn = document.getElementById('tw-industry-tab');
@@ -1308,10 +1456,10 @@
                 }
             });
         }
-        
+
         const btnRecalculate = document.getElementById('btn-recalculate-flow');
         if (btnRecalculate) {
-            btnRecalculate.addEventListener('click', function() {
+            btnRecalculate.addEventListener('click', function () {
                 fetchIndustryFlow(selectedDays, w1Slider.value / 100.0, w2Slider.value / 100.0, w3Slider.value / 100.0);
                 flowLoaded = true;
             });
@@ -1341,14 +1489,14 @@
         // --- SEC Ticker Autocomplete Search ---
         let searchTimeout;
         searchInputs.forEach(inputEl => {
-            inputEl.addEventListener('input', function() {
+            inputEl.addEventListener('input', function () {
                 const query = this.value.trim();
-                
+
                 // 同步其他 search input 的文字
                 searchInputs.forEach(otherInput => {
                     if (otherInput !== inputEl) otherInput.value = query;
                 });
-                
+
                 clearTimeout(searchTimeout);
                 searchTimeout = setTimeout(async () => {
                     try {
@@ -1356,12 +1504,12 @@
                         const data = await res.json();
                         if (data.stocks) {
                             const currentVal = getSelectedTicker();
-                            
+
                             // 更新所有下拉選單的選項
                             selectDropdowns.forEach(dropdown => {
                                 dropdown.innerHTML = '';
                                 let hasCurrent = false;
-                                
+
                                 data.stocks.forEach(s => {
                                     if (s.symbol === currentVal) hasCurrent = true;
                                     const opt = document.createElement('option');
@@ -1369,7 +1517,7 @@
                                     opt.textContent = s.symbol + ' - ' + (s.name || '');
                                     dropdown.appendChild(opt);
                                 });
-                                
+
                                 if (currentVal && !hasCurrent) {
                                     const opt = document.createElement('option');
                                     opt.value = currentVal;
@@ -1388,9 +1536,9 @@
 
         // --- Ticker Change: 同步所有下拉選單並重載活躍的 SEC tab (不自動加載 Holders 數據) ---
         selectDropdowns.forEach(dropdown => {
-            dropdown.addEventListener('change', function() {
+            dropdown.addEventListener('change', function () {
                 const selectedVal = this.value;
-                
+
                 // 同步更新所有其他下拉選單的值
                 selectDropdowns.forEach(otherDropdown => {
                     if (otherDropdown !== dropdown) {
@@ -1413,10 +1561,10 @@
         // --- Holders 確認按鈕事件：生成當隻股票的持股機構數據 ---
         const btnGenerateHolders = document.getElementById('btn-generate-holders');
         if (btnGenerateHolders) {
-            btnGenerateHolders.addEventListener('click', async function() {
+            btnGenerateHolders.addEventListener('click', async function () {
                 const ticker = getSelectedTicker();
                 if (!ticker) { alert('Please select a ticker first.'); return; }
-                
+
                 const usContainer = document.getElementById('us-charts-container');
                 const usLoadingText = document.getElementById('us-loading-text');
                 if (usLoadingText) {
@@ -1424,7 +1572,7 @@
                     usLoadingText.textContent = `Fetching institutional holders for ${ticker}...`;
                 }
                 usContainer.innerHTML = '';
-                
+
                 try {
                     const res = await fetch(`/chips/api/us-holders/?ticker=${ticker}`);
                     const json = await res.json();
@@ -1491,20 +1639,20 @@
         // --- Load Full Ticker List ---
         let tickerListLoaded = false;
         loadButtons.forEach(btn => {
-            btn.addEventListener('click', async function() {
+            btn.addEventListener('click', async function () {
                 if (tickerListLoaded) return;
-                
+
                 loadButtons.forEach(b => {
                     b.disabled = true;
                     b.innerHTML = '<div class="spinner-border spinner-border-sm"></div> Loading...';
                 });
-                
+
                 try {
                     const res = await fetch('/chips/api/us-stocks/');
                     const data = await res.json();
                     if (data.stocks && data.stocks.length > 0) {
                         const currentVal = getSelectedTicker();
-                        
+
                         selectDropdowns.forEach(dropdown => {
                             const existingVals = new Set();
                             Array.from(dropdown.options).forEach(o => existingVals.add(o.value));
@@ -1518,9 +1666,9 @@
                             });
                             dropdown.value = currentVal;
                         });
-                        
+
                         tickerListLoaded = true;
-                        
+
                         loadButtons.forEach(b => {
                             b.innerHTML = '<i class="bi bi-check-lg me-1"></i> Loaded (' + data.stocks.length + ')';
                             b.classList.replace('btn-outline-secondary', 'btn-outline-success');
@@ -1720,7 +1868,7 @@
         async function triggerSecSync(type) {
             let apiUrl = '';
             let syncMsg = '';
-            
+
             if (type === '13f') {
                 const cik = document.getElementById('chipsInstitutionSelector').value;
                 if (!cik) { alert('Please select an institution first.'); return; }
@@ -1737,26 +1885,26 @@
                 apiUrl = secBaseUrl + '/sync/financial/?ticker=' + ticker;
                 syncMsg = 'Syncing Financials for ' + ticker + '...';
             }
-            
+
             // 顯示所有同步狀態指示器
             syncStatuses.forEach(el => el.style.display = '');
             syncTexts.forEach(el => el.textContent = syncMsg);
-            
-            if (type === '13f') { 
-                if (btnSync13F) btnSync13F.disabled = true; 
-            } else if (type === 'insider') { 
-                syncInsiderBtns.forEach(btn => btn.disabled = true); 
+
+            if (type === '13f') {
+                if (btnSync13F) btnSync13F.disabled = true;
+            } else if (type === 'insider') {
+                syncInsiderBtns.forEach(btn => btn.disabled = true);
             } else if (type === 'financial') {
                 syncFinancialBtns.forEach(btn => btn.disabled = true);
             }
-            
+
             try {
                 const res = await fetch(apiUrl);
                 const data = await res.json();
-                
+
                 // 隱藏所有狀態指示器
                 syncStatuses.forEach(el => el.style.display = 'none');
-                
+
                 if (data.status === 'success' || data.message) {
                     alert('Sync successful: ' + (data.message || ''));
                     const ticker = getSelectedTicker();
@@ -1778,7 +1926,7 @@
                 syncStatuses.forEach(el => el.style.display = 'none');
                 alert('Sync request error: ' + e);
             }
-            
+
             if (btnSync13F) btnSync13F.disabled = false;
             syncInsiderBtns.forEach(btn => btn.disabled = false);
             syncFinancialBtns.forEach(btn => btn.disabled = false);
@@ -1793,26 +1941,26 @@
         const usMoneyFlowTab = document.getElementById('us-moneyflow-tab');
         const selectMfDays = document.getElementById('us-mf-days');
         const selectMfLimit = document.getElementById('us-mf-limit');
-        
+
         async function fetchUSMoneyFlow() {
             const days = selectMfDays ? selectMfDays.value : 5;
             const limit = selectMfLimit ? selectMfLimit.value : 200;
-            
+
             const loader = document.getElementById('us-moneyflow-loader');
             const empty = document.getElementById('us-moneyflow-empty');
             const chartDiv = document.getElementById('us-moneyflow-chart');
-            
+
             if (loader) loader.style.display = '';
             if (empty) empty.style.display = 'none';
             if (chartDiv) chartDiv.style.opacity = '0.3';
-            
+
             try {
                 const res = await fetch(`/chips/api/us-money-flow/?days=${days}&limit=${limit}`);
                 const json = await res.json();
-                
+
                 if (loader) loader.style.display = 'none';
                 if (chartDiv) chartDiv.style.opacity = '1';
-                
+
                 if (json.status === 'success' && json.data && json.data.length > 0) {
                     renderMoneyFlowTreeMap(json.data);
                 } else {
@@ -1829,7 +1977,7 @@
                 }
             }
         }
-        
+
         function renderMoneyFlowTreeMap(data) {
             const chartData = data.map(item => ({
                 x: `${item.symbol}\n$${item.close.toFixed(1)}\n${item.net_flow_ratio > 0 ? '+' : ''}${item.net_flow_ratio.toFixed(1)}%`,
@@ -1846,7 +1994,7 @@
                 else if (ratio >= -15) return '#ff3b30';   // Outflow (Red)
                 else return '#b31b1b';                    // Strong Outflow (Deep Red)
             });
-            
+
             const options = {
                 series: [{
                     data: chartData
@@ -1881,7 +2029,7 @@
                     }
                 }
             };
-            
+
             const chartContainer = document.getElementById('us-moneyflow-chart');
             if (chartContainer) {
                 if (moneyFlowChart) {
@@ -1892,7 +2040,7 @@
                 moneyFlowChart.render();
             }
         }
-        
+
         if (selectMfDays) selectMfDays.addEventListener('change', fetchUSMoneyFlow);
         if (selectMfLimit) selectMfLimit.addEventListener('change', fetchUSMoneyFlow);
 
@@ -1907,7 +2055,7 @@
         const usFinancialTab = document.getElementById('us-financial-tab');
 
         if (us13fTab) {
-            us13fTab.addEventListener('shown.bs.tab', function() {
+            us13fTab.addEventListener('shown.bs.tab', function () {
                 const cik = document.getElementById('chipsInstitutionSelector').value;
                 if (!sec13fLoaded || !cached13f[cik]) {
                     fetchSec13F(cik);
@@ -1917,7 +2065,7 @@
         }
 
         if (usInsiderTab) {
-            usInsiderTab.addEventListener('shown.bs.tab', function() {
+            usInsiderTab.addEventListener('shown.bs.tab', function () {
                 const ticker = getSelectedTicker();
                 if (!secInsiderLoaded || !cachedInsider[ticker]) {
                     fetchInsiderTrades(ticker);
@@ -1927,7 +2075,7 @@
         }
 
         if (usFinancialTab) {
-            usFinancialTab.addEventListener('shown.bs.tab', function() {
+            usFinancialTab.addEventListener('shown.bs.tab', function () {
                 const ticker = getSelectedTicker();
                 if (!secFinLoaded || !cachedFinancial[ticker]) {
                     fetchFinancialData(ticker);
@@ -1935,9 +2083,9 @@
                 }
             });
         }
-        
+
         if (usMoneyFlowTab) {
-            usMoneyFlowTab.addEventListener('shown.bs.tab', function() {
+            usMoneyFlowTab.addEventListener('shown.bs.tab', function () {
                 if (!moneyflowLoaded) {
                     fetchUSMoneyFlow();
                     moneyflowLoaded = true;
@@ -1948,7 +2096,7 @@
         // --- Institution Selector Change ---
         const chipsInstitutionSelector = document.getElementById('chipsInstitutionSelector');
         if (chipsInstitutionSelector) {
-            chipsInstitutionSelector.addEventListener('change', function() {
+            chipsInstitutionSelector.addEventListener('change', function () {
                 sec13fLoaded = false;
                 fetchSec13F(this.value);
             });
@@ -1997,7 +2145,7 @@
         }
 
         if (twMasterTab) {
-            twMasterTab.addEventListener('shown.bs.tab', function() {
+            twMasterTab.addEventListener('shown.bs.tab', function () {
                 if (!twMasterLoaded) {
                     const master = twMasterSelect ? twMasterSelect.value : 'buffett';
                     fetchMasterSelection('tw', master);
@@ -2007,7 +2155,7 @@
         }
 
         if (usMasterTab) {
-            usMasterTab.addEventListener('shown.bs.tab', function() {
+            usMasterTab.addEventListener('shown.bs.tab', function () {
                 if (!usMasterLoaded) {
                     const master = usMasterSelect ? usMasterSelect.value : 'buffett';
                     fetchMasterSelection('us', master);
@@ -2017,14 +2165,14 @@
         }
 
         if (twMasterSelect) {
-            twMasterSelect.addEventListener('change', function() {
+            twMasterSelect.addEventListener('change', function () {
                 updateMasterUI('tw', this.value);
                 fetchMasterSelection('tw', this.value);
             });
         }
 
         if (usMasterSelect) {
-            usMasterSelect.addEventListener('change', function() {
+            usMasterSelect.addEventListener('change', function () {
                 updateMasterUI('us', this.value);
                 fetchMasterSelection('us', this.value);
             });
@@ -2034,7 +2182,7 @@
         const setupMasterIndustryFilter = (market) => {
             const select = document.getElementById(`${market}-master-industry-select`);
             if (!select) return;
-            select.addEventListener('change', function() {
+            select.addEventListener('change', function () {
                 const selectedVal = this.value;
                 const tbody = document.getElementById(`${market}-master-tbody`);
                 if (!tbody) return;
@@ -2071,7 +2219,7 @@
 
                 if (json.status === 'success' && json.data && json.data.length > 0) {
                     if (wrap) wrap.style.display = '';
-                    
+
                     // 動態渲染產業選單
                     const industries = Array.from(new Set(json.data.map(item => item.industry).filter(Boolean)));
                     if (indSelect) {
@@ -2098,14 +2246,14 @@
                             roeStr = (item.roe * 100).toFixed(2) + '%';
                             gmStr = (item.gross_margin * 100).toFixed(2) + '%';
                             debtStr = (item.debt_ratio * 100).toFixed(2) + '%';
-                            
+
                             // 業界標準表示：成長率達到或超過 300% 上限時標示為 > 300%
                             if (item.net_income_growth >= 3.0) {
                                 growthStr = '> 300%';
                             } else {
                                 growthStr = (item.net_income_growth * 100).toFixed(2) + '%';
                             }
-                        } 
+                        }
                         else if (master === 'lynch') {
                             roeClass = item.roe >= 0.10 ? 'text-success fw-bold' : (item.roe >= 0.05 ? 'text-warning fw-bold' : 'text-danger fw-bold');
                             gmClass = item.gross_margin >= 0.30 ? 'text-success fw-bold' : 'text-danger fw-bold';
@@ -2117,7 +2265,7 @@
                             gmStr = (item.gross_margin * 100).toFixed(2) + '%';
                             debtStr = (item.debt_ratio * 100).toFixed(2) + '%';
                             growthStr = peg >= 99.0 ? 'N/A' : (peg >= 5.0 ? '> 5.0' : peg.toFixed(2));
-                        } 
+                        }
                         else if (master === 'oneil') {
                             roeClass = item.roe > 0 ? 'text-success fw-bold' : 'text-danger fw-bold';
                             gmClass = item.gross_margin >= 0.15 ? 'text-success fw-bold' : (item.gross_margin > 0 ? 'text-warning fw-bold' : 'text-danger fw-bold');
@@ -2166,6 +2314,101 @@
 
         const btnRefreshTwMaster = document.getElementById('btn-refresh-tw-master');
         const btnRefreshUsMaster = document.getElementById('btn-refresh-us-master');
+        if (btnRefreshTwMaster) {
+            btnRefreshTwMaster.addEventListener('click', async function () {
+                btnRefreshTwMaster.disabled = true;
+                try {
+                    const master = twMasterSelect ? twMasterSelect.value : 'buffett';
+                    await fetchMasterSelection('tw', master, true);
+                } finally {
+                    btnRefreshTwMaster.disabled = false;
+                }
+            });
+        }
+        if (btnRefreshUsMaster) {
+            btnRefreshUsMaster.addEventListener('click', async function () {
+                btnRefreshUsMaster.disabled = true;
+                try {
+                    const master = usMasterSelect ? usMasterSelect.value : 'buffett';
+                    await fetchMasterSelection('us', master, true);
+                } finally {
+                    btnRefreshUsMaster.disabled = false;
+                }
+            });
+        }
+
+        function getCsrfToken() {
+            const match = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+            return match ? decodeURIComponent(match[1]) : '';
+        }
+
+        function bindMarketRefreshButton(market, btnId, statusId) {
+            const btn = document.getElementById(btnId);
+            const statusEl = document.getElementById(statusId);
+            if (!btn) return;
+            let pollTimer = null;
+
+            btn.addEventListener('click', async function () {
+                if (btn.disabled) return;
+                btn.disabled = true;
+                const origHtml = btn.innerHTML;
+                btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1" role="status"></span> 更新中...';
+                if (statusEl) {
+                    statusEl.style.display = '';
+                    statusEl.textContent = '已送出更新請求...';
+                }
+
+                try {
+                    const res = await fetch(`/chips/api/refresh/${market}/`, {
+                        method: 'POST',
+                        headers: {
+                            'X-CSRFToken': getCsrfToken(),
+                            'Content-Type': 'application/json'
+                        },
+                        credentials: 'same-origin'
+                    });
+                    const payload = await res.json();
+                    if (!res.ok) {
+                        if (statusEl) statusEl.textContent = payload.error || '更新請求受限';
+                        btn.disabled = false;
+                        btn.innerHTML = origHtml;
+                        return;
+                    }
+
+                    if (statusEl) statusEl.textContent = payload.message || '背景更新執行中...';
+                    pollTimer = setInterval(async () => {
+                        try {
+                            const stRes = await fetch(`/chips/api/refresh-status/${market}/`, { credentials: 'same-origin' });
+                            const stData = await stRes.json();
+                            if (statusEl && stData.message) {
+                                statusEl.textContent = stData.message;
+                            }
+                            if (stData.status === 'done' || stData.status === 'error' || stData.status === 'idle') {
+                                clearInterval(pollTimer);
+                                pollTimer = null;
+                                btn.disabled = false;
+                                btn.innerHTML = origHtml;
+                                if (stData.status === 'done') {
+                                    setTimeout(() => window.location.reload(), 800);
+                                }
+                            }
+                        } catch (pollErr) {
+                            clearInterval(pollTimer);
+                            pollTimer = null;
+                            btn.disabled = false;
+                            btn.innerHTML = origHtml;
+                        }
+                    }, 3000);
+                } catch (err) {
+                    if (statusEl) statusEl.textContent = '連線失敗: ' + err.message;
+                    btn.disabled = false;
+                    btn.innerHTML = origHtml;
+                }
+            });
+        }
+
+        bindMarketRefreshButton('tw', 'btn-refresh-tw-chips', 'tw-chips-refresh-status');
+        bindMarketRefreshButton('us', 'btn-refresh-us-chips', 'us-chips-refresh-status');
 
         // =========================================================================
         // NotebookLM 4 大籌碼模組 AJAX 載入與圖表渲染邏輯
@@ -2176,7 +2419,7 @@
             try {
                 const res = await fetch('/chips/api/chip-deconstruction/');
                 const data = await res.json();
-                
+
                 const tbodyStrong = document.querySelector('#table-strong-hands tbody');
                 const tbodyWeak = document.querySelector('#table-weak-hands tbody');
 
@@ -2185,7 +2428,7 @@
                         tbodyStrong.innerHTML = data.strong_hands.map(item => `
                             <tr>
                                 <td><span class="fw-bold text-primary">${item.symbol}</span> <span class="small text-muted">${item.name}</span></td>
-                                <td class="fw-bold">$${item.close}</td>
+                                <td class="fw-bold">$${(Number(item.close) || 0).toFixed(2)}</td>
                                 <td><span class="badge bg-success px-2 py-1">${item.consec_buys} 天連買</span></td>
                                 <td><span class="${item.margin_change <= 0 ? 'text-success fw-bold' : 'text-secondary'}">${item.margin_change > 0 ? '+' : ''}${item.margin_change} 張</span></td>
                                 <td class="text-end pe-3 fw-bold text-success">+$${item.net_flow_m}M</td>
@@ -2197,7 +2440,7 @@
                         tbodyWeak.innerHTML = data.weak_hands_warning.map(item => `
                             <tr>
                                 <td><span class="fw-bold text-danger">${item.symbol}</span> <span class="small text-muted">${item.name}</span></td>
-                                <td class="fw-bold">$${item.close}</td>
+                                <td class="fw-bold">$${(Number(item.close) || 0).toFixed(2)}</td>
                                 <td><span class="badge bg-danger px-2 py-1">${item.consec_sells || 0} 天連賣</span></td>
                                 <td><span class="${item.margin_change > 0 ? 'text-danger fw-bold' : 'text-muted'}">${item.margin_change > 0 ? '+' : ''}${item.margin_change} 張</span></td>
                                 <td class="text-end pe-3 fw-bold text-danger">-$${Math.abs(item.net_flow_m)}M</td>
@@ -2213,10 +2456,18 @@
         // 2. 集保戶大戶權分散
         let distChart = null;
         async function fetchShareholderDist(ticker = '2330') {
+            const btnDist = document.getElementById('btn-fetch-dist');
+            const statusBadge = document.getElementById('dist-status-badge');
+            const chartEl = document.querySelector("#chart-shareholder-dist");
+            if (btnDist) btnDist.disabled = true;
+            if (statusBadge) {
+                statusBadge.innerText = '籌碼狀態: 載入集保分散資料中...';
+                statusBadge.className = 'badge fs-6 p-2 bg-secondary text-white';
+            }
             try {
-                const res = await fetch(`/chips/api/shareholder-distribution/?ticker=${ticker}`);
+                const res = await fetch(`/chips/api/shareholder-distribution/?ticker=${encodeURIComponent(ticker)}`);
                 const data = await res.json();
-                
+
                 if (data.status === 'success') {
                     document.getElementById('dist-consec-badge').innerText = `大戶連續集中: ${data.consec_weeks} 週`;
                     document.getElementById('dist-status-badge').innerText = `籌碼狀態: ${data.trend_status}`;
@@ -2226,38 +2477,60 @@
                     const chartTextColor = isDark ? '#e0e0e0' : '#333333';
                     const chartLabelStyle = { fontSize: '15px', colors: [chartTextColor] };
 
-                    const options = {
-                        series: data.chart_data.series,
-                        chart: { type: 'line', height: 420, toolbar: { show: true }, foreColor: chartTextColor },
-                        colors: ['#2e7d32', '#d32f2f'],
-                        stroke: { width: [3, 3], curve: 'smooth' },
-                        xaxis: {
-                            categories: data.chart_data.categories,
-                            labels: { style: { fontSize: '15px', colors: chartTextColor } }
-                        },
-                        yaxis: {
-                            title: { text: '持股比例 (%)', style: { fontSize: '15px', color: chartTextColor } },
-                            labels: { style: chartLabelStyle }
-                        },
-                        legend: { fontSize: '15px', labels: { colors: chartTextColor } },
-                        tooltip: { shared: true, intersect: false },
-                        theme: { mode: isDark ? 'dark' : 'light' }
-                    };
-
-                    if (distChart) distChart.destroy();
-                    distChart = new ApexCharts(document.querySelector("#chart-shareholder-dist"), options);
-                    distChart.render();
+                    if (distChart) {
+                        distChart.destroy();
+                        distChart = null;
+                    }
+                    if (data.chart_data && data.chart_data.series && data.chart_data.series.length > 0) {
+                        if (chartEl) chartEl.innerHTML = '';
+                        const options = {
+                            series: data.chart_data.series,
+                            chart: { type: 'line', height: 420, toolbar: { show: true }, foreColor: chartTextColor },
+                            colors: ['#2e7d32', '#d32f2f'],
+                            stroke: { width: [3, 3], curve: 'smooth' },
+                            xaxis: {
+                                categories: data.chart_data.categories,
+                                labels: { style: { fontSize: '15px', colors: chartTextColor } }
+                            },
+                            yaxis: {
+                                title: { text: '持股比例 (%)', style: { fontSize: '15px', color: chartTextColor } },
+                                labels: { style: chartLabelStyle }
+                            },
+                            legend: { fontSize: '15px', labels: { colors: chartTextColor } },
+                            tooltip: { shared: true, intersect: false },
+                            theme: { mode: isDark ? 'dark' : 'light' }
+                        };
+                        distChart = new ApexCharts(chartEl, options);
+                        distChart.render();
+                    } else if (chartEl) {
+                        chartEl.innerHTML = '<div class="py-5 text-center text-muted">目前尚無該標的集保分散歷史資料</div>';
+                    }
                 }
             } catch (err) {
                 console.error("fetchShareholderDist error:", err);
+                if (statusBadge) {
+                    statusBadge.innerText = '籌碼狀態: 查詢失敗';
+                    statusBadge.className = 'badge fs-6 p-2 bg-danger text-white';
+                }
+            } finally {
+                if (btnDist) btnDist.disabled = false;
             }
         }
 
         const btnFetchDist = document.getElementById('btn-fetch-dist');
+        const distTickerInput = document.getElementById('dist-ticker-input');
         if (btnFetchDist) {
             btnFetchDist.addEventListener('click', () => {
-                const ticker = document.getElementById('dist-ticker-input').value.trim() || '2330';
+                const ticker = distTickerInput ? (distTickerInput.value.trim() || '2330') : '2330';
                 fetchShareholderDist(ticker);
+            });
+        }
+        if (distTickerInput) {
+            distTickerInput.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    fetchShareholderDist(distTickerInput.value.trim() || '2330');
+                }
             });
         }
 
@@ -2266,7 +2539,7 @@
             try {
                 const res = await fetch('/chips/api/chip-divergence/');
                 const data = await res.json();
-                
+
                 const tbody = document.querySelector('#table-divergence tbody');
                 if (tbody && data.status === 'success') {
                     tbody.innerHTML = data.data.map(item => `
@@ -2288,54 +2561,106 @@
 
         // 4. 台股關鍵分點
         let branchChart = null;
-        async function fetchKeyBranches(ticker = '2330') {
+        async function fetchKeyBranches(ticker = '2330', daysOverride = null) {
+            const btnBrk = document.getElementById('btn-fetch-branches');
+            const daysSel = document.getElementById('branch-days-select');
+            const daysVal = daysOverride || (daysSel ? daysSel.value : 1);
+            const listContainer = document.getElementById('list-branch-details');
+            if (btnBrk) btnBrk.disabled = true;
+            if (listContainer) {
+                listContainer.innerHTML = '<div class="p-4 text-center text-muted"><div class="spinner-border spinner-border-sm text-primary me-2"></div>載入真實券商分點明細中...</div>';
+            }
             try {
-                const res = await fetch(`/chips/api/key-branches/?ticker=${ticker}`);
+                const res = await fetch(`/chips/api/key-branches/?ticker=${encodeURIComponent(ticker)}&days=${encodeURIComponent(daysVal)}`);
                 const data = await res.json();
 
                 if (data.status === 'success') {
+                    const dtBadge = document.getElementById('branch-report-date-badge');
+                    const prBadge = document.getElementById('branch-price-badge');
+                    if (dtBadge) dtBadge.textContent = `資料日: ${data.report_date || '--'}`;
+                    if (prBadge) prBadge.textContent = `收盤價: ${data.current_price ? '$' + data.current_price : '--'}`;
+
                     const isDarkBranch = document.documentElement.getAttribute('data-bs-theme') === 'dark';
                     const branchTextColor = isDarkBranch ? '#e0e0e0' : '#333333';
 
-                    const options = {
-                        series: data.chart_data.series,
-                        chart: { type: 'bar', height: 400, toolbar: { show: false }, foreColor: branchTextColor },
-                        plotOptions: { bar: { horizontal: true, distributed: true } },
-                        colors: data.branches.map(b => b.net_buy >= 0 ? '#26a69a' : '#ef5350'),
-                        xaxis: {
-                            categories: data.chart_data.categories,
-                            labels: { style: { fontSize: '15px', colors: branchTextColor } }
-                        },
-                        yaxis: { labels: { style: { fontSize: '15px', fontWeight: 600, colors: branchTextColor } } },
-                        legend: { fontSize: '15px', labels: { colors: branchTextColor } },
-                        theme: { mode: isDarkBranch ? 'dark' : 'light' }
-                    };
+                    if (branchChart) {
+                        branchChart.destroy();
+                        branchChart = null;
+                    }
+                    const chartEl = document.querySelector("#chart-key-branches");
+                    if (data.branches && data.branches.length > 0 && data.chart_data && data.chart_data.series) {
+                        if (chartEl) chartEl.innerHTML = '';
+                        const options = {
+                            series: data.chart_data.series,
+                            chart: { type: 'bar', height: 400, toolbar: { show: false }, foreColor: branchTextColor },
+                            plotOptions: { bar: { horizontal: true, distributed: true } },
+                            colors: data.branches.map(b => b.net_buy >= 0 ? '#26a69a' : '#ef5350'),
+                            xaxis: {
+                                categories: data.chart_data.categories,
+                                labels: { style: { fontSize: '15px', colors: branchTextColor } }
+                            },
+                            yaxis: { labels: { style: { fontSize: '15px', fontWeight: 600, colors: branchTextColor } } },
+                            legend: { fontSize: '15px', labels: { colors: branchTextColor } },
+                            theme: { mode: isDarkBranch ? 'dark' : 'light' }
+                        };
+                        branchChart = new ApexCharts(chartEl, options);
+                        branchChart.render();
+                    } else if (chartEl) {
+                        chartEl.innerHTML = '<div class="py-5 text-center text-muted">查無該標的近期券商分點資料</div>';
+                    }
 
-                    if (branchChart) branchChart.destroy();
-                    branchChart = new ApexCharts(document.querySelector("#chart-key-branches"), options);
-                    branchChart.render();
-
-                    // 分點明細
-                    const listContainer = document.getElementById('list-branch-details');
                     if (listContainer) {
-                        listContainer.innerHTML = data.branches.map(b => `
-                            <div class="list-group-item p-3">
-                                <div class="d-flex justify-content-between align-items-center mb-1">
-                                    <span class="fw-bold fs-6">${b.name}</span>
-                                    <span class="badge bg-light text-dark border fs-6">${b.type}</span>
+                        if (data.branches && data.branches.length > 0) {
+                            listContainer.innerHTML = data.branches.map(b => `
+                                <div class="list-group-item p-3">
+                                    <div class="d-flex justify-content-between align-items-center mb-1">
+                                        <span class="fw-bold fs-6">${b.name}</span>
+                                        <span class="badge bg-light text-dark border fs-6">${b.type}</span>
+                                    </div>
+                                    <div class="d-flex justify-content-between small text-muted">
+                                        <span>淨買賣超: <strong class="${b.net_buy >= 0 ? 'text-success' : 'text-danger'}">${b.net_buy > 0 ? '+' : ''}${b.net_buy} 張</strong></span>
+                                        <span>估算均價: <strong>$${b.cost}</strong></span>
+                                    </div>
+                                    ${b.alert ? `<div class="mt-2 text-danger small fw-bold"><i class="bi bi-exclamation-triangle-fill me-1"></i>${b.alert}</div>` : ''}
                                 </div>
-                                <div class="d-flex justify-content-between small text-muted">
-                                    <span>淨買超: <strong class="${b.net_buy >= 0 ? 'text-success' : 'text-danger'}">${b.net_buy} 張</strong></span>
-                                    <span>買均價: <strong>$${b.cost}</strong></span>
-                                </div>
-                                ${b.alert ? `<div class="mt-2 text-danger small fw-bold"><i class="bi bi-exclamation-triangle-fill me-1"></i>${b.alert}</div>` : ''}
-                            </div>
-                        `).join('');
+                            `).join('');
+                        } else {
+                            listContainer.innerHTML = '<div class="p-4 text-center text-muted">目前尚無分點明細紀錄</div>';
+                        }
                     }
                 }
             } catch (err) {
                 console.error("fetchKeyBranches error:", err);
+                if (listContainer) {
+                    listContainer.innerHTML = '<div class="p-4 text-center text-danger">分點查詢失敗</div>';
+                }
+            } finally {
+                if (btnBrk) btnBrk.disabled = false;
             }
+        }
+
+        const btnFetchBranches = document.getElementById('btn-fetch-branches');
+        const branchDaysSelect = document.getElementById('branch-days-select');
+        const branchTickerInput = document.getElementById('branch-ticker-input');
+        if (btnFetchBranches) {
+            btnFetchBranches.addEventListener('click', () => {
+                const tk = branchTickerInput ? (branchTickerInput.value.trim() || '2330') : '2330';
+                fetchKeyBranches(tk);
+            });
+        }
+        if (branchDaysSelect) {
+            branchDaysSelect.addEventListener('change', () => {
+                const tk = branchTickerInput ? (branchTickerInput.value.trim() || '2330') : '2330';
+                fetchKeyBranches(tk, branchDaysSelect.value);
+            });
+        }
+        if (branchTickerInput) {
+            branchTickerInput.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    fetchKeyBranches(branchTickerInput.value.trim() || '2330');
+                }
+            });
         }
 
 
@@ -2366,4 +2691,3 @@
     });
 </script>
 {% endblock %}
-

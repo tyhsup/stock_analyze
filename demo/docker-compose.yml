@@ -28,6 +28,7 @@ services:
     env_file:
       - .env
     environment:
+      - TZ=Asia/Taipei
       - PYTHONUNBUFFERED=1
       - DEBUG=True
       - COLLECT_STATIC=0
@@ -117,6 +118,8 @@ services:
       - media_volume:/app/media
     env_file:
       - .env
+    environment:
+      - TZ=Asia/Taipei
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
@@ -150,6 +153,8 @@ services:
       - ../Gemini_task:/app/Gemini_task
     env_file:
       - .env
+    environment:
+      - TZ=Asia/Taipei
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:

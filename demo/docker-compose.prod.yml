@@ -63,6 +63,7 @@ services:
     env_file:
       - .env
     environment:
+      - TZ=Asia/Taipei
       - PYTHONUNBUFFERED=1
       - DEBUG=False
       - COLLECT_STATIC=0
@@ -149,6 +150,7 @@ services:
     env_file:
       - .env
     environment:
+      - TZ=Asia/Taipei
       - PYTHONUNBUFFERED=1
       - DEBUG=False
       - LLM_AUTO_DISCOVERY=${LLM_AUTO_DISCOVERY:-True}
@@ -187,6 +189,7 @@ services:
     env_file:
       - .env
     environment:
+      - TZ=Asia/Taipei
       - PYTHONUNBUFFERED=1
       - DEBUG=False
       - LLM_AUTO_DISCOVERY=${LLM_AUTO_DISCOVERY:-True}

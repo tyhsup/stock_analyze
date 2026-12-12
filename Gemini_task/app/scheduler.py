@@ -2,11 +2,20 @@ import time
 import queue
 import logging
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 from .database import SessionLocal, engine
 from .models import Base, Job
 from .executors import EXECUTORS
+
+
+def _now_taipei() -> datetime:
+    """統一回傳台灣標準時間 (Asia/Taipei, UTC+8) 無時區標記 datetime，解決容器 UTC 時區偏差。"""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Asia/Taipei")).replace(tzinfo=None)
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
 
 # 初始化資料表 (SQLite)
 Base.metadata.create_all(bind=engine)
@@ -37,7 +46,7 @@ def _recover_stale_running_jobs():
         stale_jobs = db.query(Job).filter(Job.status == "running").all()
         for job in stale_jobs:
             job.status = "failed"
-            job.completion_time = datetime.now()
+            job.completion_time = _now_taipei()
             job.remarks = f"系統重啟，自動將未完成的任務標記為 failed | {job.remarks or ''}"[:500]
             logger.info(f"已恢復卡死任務 ID {job.id} ({job.name}) 為 failed")
         db.commit()
@@ -57,7 +66,7 @@ def _heartbeat_worker(job_id: int, stop_heartbeat_event: threading.Event):
         try:
             job = db.query(Job).filter(Job.id == job_id).first()
             if job and job.status == "running":
-                job.last_heartbeat = datetime.now()
+                job.last_heartbeat = _now_taipei()
                 db.commit()
                 logger.debug(f"Job-{job_id} 心跳已更新")
             else:
@@ -111,7 +120,7 @@ def worker_loop(worker_id: int):
                 db.close()
                 continue
             
-            start_time = datetime.now()
+            start_time = _now_taipei()
             
             # 尋找對應的執行器並執行
             executor_func = EXECUTORS.get(job.task_type)
@@ -119,7 +128,7 @@ def worker_loop(worker_id: int):
                 raise ValueError(f"找不到任務類型 {job.task_type} 對應的執行器")
                 
             # 初始化心跳時間
-            job.last_heartbeat = datetime.now()
+            job.last_heartbeat = _now_taipei()
             db.commit()
 
             # 啟動心跳執行緒
@@ -142,7 +151,7 @@ def worker_loop(worker_id: int):
                 hb_thread.join(timeout=2)
             
             # 執行成功：更新狀態與耗時
-            end_time = datetime.now()
+            end_time = _now_taipei()
             duration = (end_time - start_time).total_seconds()
             
             # 重新取得 job (防止 Session 斷開)
@@ -158,7 +167,7 @@ def worker_loop(worker_id: int):
             
         except Exception as e:
             logger.exception(f"Job ID {job_id} 執行失敗")
-            end_time = datetime.now()
+            end_time = _now_taipei()
             duration = (end_time - start_time).total_seconds() if 'start_time' in locals() else 0.0
             
             try:
@@ -226,7 +235,7 @@ def watcher_loop():
     while not stop_event.is_set():
         db = get_db_session()
         try:
-            now = datetime.now()
+            now = _now_taipei()
             
             # 1. 偵測狀態為 "running" 且 last_heartbeat 超時的任務 (例如 5 分鐘無心跳)
             stale_threshold = now - timedelta(minutes=5)

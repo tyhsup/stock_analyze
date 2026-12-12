@@ -1,9 +1,15 @@
 import sys
 import os
 import csv
+import re
+import time
+import random
 import logging
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
 import requests
 import pandas as pd
+from bs4 import BeautifulSoup
 from datetime import datetime, date
 from sqlalchemy import text
 
@@ -31,8 +37,34 @@ class TDCCDistributionManager:
             "temp_tdcc_distribution.csv"
         )
         self.headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
         }
+        self.init_summary_table()
+
+    def init_summary_table(self) -> None:
+        """
+        建立集保週歷史擴充摘要表 stock_tdcc_weekly_summary（零 ALTER 鎖表風險，並與既有 stock_shareholder_distribution 雙表相容）。
+        """
+        ddl = """
+        CREATE TABLE IF NOT EXISTS `stock_tdcc_weekly_summary` (
+            `date` DATE NOT NULL,
+            `number` VARCHAR(20) NOT NULL,
+            `large_400_pct` DECIMAL(8, 4) NOT NULL DEFAULT 0.0000 COMMENT '400張以上大戶持股比(%)',
+            `large_1000_pct` DECIMAL(8, 4) NOT NULL DEFAULT 0.0000 COMMENT '1000張以上大戶持股比(%)',
+            `small_10_pct` DECIMAL(8, 4) NOT NULL DEFAULT 0.0000 COMMENT '10張以下散戶持股比(%)',
+            `small_20_pct` DECIMAL(8, 4) NOT NULL DEFAULT 0.0000 COMMENT '20張以下散戶持股比(%)',
+            `total_shareholders` INT NOT NULL DEFAULT 0,
+            `source` VARCHAR(30) NOT NULL DEFAULT 'tdcc_opendata',
+            `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (`date`, `number`),
+            INDEX `idx_tdcc_num_date` (`number`, `date`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """
+        try:
+            with self.sql.engine.begin() as conn:
+                conn.execute(text(ddl))
+        except Exception as e:
+            logger.error(f"初始化 stock_tdcc_weekly_summary 失敗: {e}")
 
     def download_csv(self) -> bool:
         """串流下載大型 CSV 檔案並存入本地，配合 SSL 容錯"""
@@ -113,51 +145,67 @@ class TDCCDistributionManager:
                 if number not in stock_data:
                     stock_data[number] = {
                         'date': formatted_date,
+                        'small_10_ratio': 0.0,
                         'class_1_5_ratio': 0.0,
+                        'large_400_ratio': 0.0,
                         'class_15_ratio': 0.0,
-                        'total_shareholders': 0
+                        'total_shareholders': 0,
+                        'sum_people_1_15': 0,
                     }
-                
-                # 散戶比例：持股分級 1-5 級 (20張以下) 的比例加總
+
+                # 10張以下散戶比例：持股分級 1-3 級 (1~999, 1000~5000, 5001~10000股)
+                if 1 <= level <= 3:
+                    stock_data[number]['small_10_ratio'] += ratio
+
+                # 20張以下散戶比例：持股分級 1-5 級
                 if 1 <= level <= 5:
                     stock_data[number]['class_1_5_ratio'] += ratio
-                
-                # 千張大股東比例：持股分級 15 級 (1000張以上) 的比例
-                elif level == 15:
+
+                # 400張以上大戶比例：持股分級 12-15 級 (400~600, 600~800, 800~1000, 1000張以上)
+                if 12 <= level <= 15:
+                    stock_data[number]['large_400_ratio'] += ratio
+
+                # 千張大股東比例：持股分級 15 級 (1000張以上)
+                if level == 15:
                     stock_data[number]['class_15_ratio'] = ratio
-                
+
                 # 合計級距：集保所通常以 17 代表合計
-                # 若為 17，我們可以直接抓取總人數
-                elif level == 17:
+                if level == 17:
                     stock_data[number]['total_shareholders'] = people
-                
-                # 如果沒有合計級距，我們可以在後面加總所有級距的 total_shareholders
-                # 為了保險，若 level 介於 1 到 15 之間，我們也累計人數 (防止有些資料沒有合計列)
-                if 1 <= level <= 15:
-                    # 如果尚未設定合計級距的人數，就先用累加的
-                    if stock_data[number]['total_shareholders'] == 0 or level == 15:
-                        pass # 優先使用 17 級合計
+                elif 1 <= level <= 15:
+                    stock_data[number]['sum_people_1_15'] += people
 
                 row_count += 1
                 if row_count % 100000 == 0:
                     logger.info(f"已讀取 {row_count} 行數據...")
-            
+
             f.close()
-            
-            # 對於沒有 17 級的資料，或者需要校正的，我們確認總股東人數有值
+
             # 準備寫入資料庫的資料
             db_rows = []
+            summary_rows = []
             for num, item in stock_data.items():
+                tot_ppl = item['total_shareholders'] or item['sum_people_1_15']
                 db_rows.append({
                     'date': item['date'],
                     'number': num,
                     'class_1_to_5_ratio': round(item['class_1_5_ratio'], 4),
                     'class_15_ratio': round(item['class_15_ratio'], 4),
-                    'total_shareholders': item['total_shareholders']
+                    'total_shareholders': tot_ppl,
                 })
-            
+                summary_rows.append({
+                    'date': item['date'],
+                    'number': num,
+                    'large_400_pct': round(item['large_400_ratio'], 4),
+                    'large_1000_pct': round(item['class_15_ratio'], 4),
+                    'small_10_pct': round(item['small_10_ratio'], 4),
+                    'small_20_pct': round(item['class_1_5_ratio'], 4),
+                    'total_shareholders': tot_ppl,
+                    'source': 'tdcc_opendata',
+                })
+
             logger.info(f"解析完成，共有 {len(db_rows)} 檔股票股權分散數據。開始寫入資料庫...")
-            
+
             # 批次寫入資料庫 (ON DUPLICATE KEY UPDATE)
             if db_rows:
                 with self.sql.engine.begin() as conn:
@@ -170,13 +218,26 @@ class TDCCDistributionManager:
                             class_15_ratio=VALUES(class_15_ratio),
                             total_shareholders=VALUES(total_shareholders)
                     """
-                    # 分批寫入防止 SQL 語句過長
-                    batch_size = 5000
+                    sql_sum = """
+                        INSERT INTO `stock_tdcc_weekly_summary` (
+                            date, number, large_400_pct, large_1000_pct, small_10_pct, small_20_pct, total_shareholders, source
+                        ) VALUES (
+                            :date, :number, :large_400_pct, :large_1000_pct, :small_10_pct, :small_20_pct, :total_shareholders, :source
+                        )
+                        ON DUPLICATE KEY UPDATE
+                            large_400_pct=VALUES(large_400_pct),
+                            large_1000_pct=VALUES(large_1000_pct),
+                            small_10_pct=VALUES(small_10_pct),
+                            small_20_pct=VALUES(small_20_pct),
+                            total_shareholders=VALUES(total_shareholders),
+                            source=VALUES(source)
+                    """
+                    batch_size = 2000
                     for i in range(0, len(db_rows), batch_size):
-                        batch = db_rows[i:i+batch_size]
-                        conn.execute(text(sql), batch)
-                
-            logger.info("✅ 股權分散表成功寫入 MySQL。")
+                        conn.execute(text(sql), db_rows[i:i + batch_size])
+                        conn.execute(text(sql_sum), summary_rows[i:i + batch_size])
+
+            logger.info("集保股權分散表成功寫入 MySQL (stock_shareholder_distribution + stock_tdcc_weekly_summary)。")
             return True
             
         except Exception as e:
@@ -191,10 +252,144 @@ class TDCCDistributionManager:
                 except Exception as e_clean:
                     logger.warning(f"清理暫存檔案失敗: {e_clean}")
 
-    def run(self):
-        """下載並解析更新"""
+    def backfill_ticker_history_from_web(self, ticker: str, weeks: int = 12) -> int:
+        """
+        當指定個股於資料庫內集保週數不足時，自公開集保週表頁面補齊近 weeks 週歷史籌碼集中度並寫回資料庫快取。
+        僅寫入資料庫尚未存在之週期（不覆蓋官方 TDCC Open Data 精確級距值）。
+        """
+        clean = str(ticker or "").strip().upper().replace(".TWO", "").replace(".TW", "").strip()
+        if not clean:
+            return 0
+
+        url = f"https://histock.tw/stock/large.aspx?no={clean}"
+        try:
+            time.sleep(random.uniform(1.5, 3.0))
+            resp = requests.get(url, headers=self.headers, timeout=12)
+            if resp.status_code != 200:
+                return 0
+            html_text = resp.content.decode("utf-8", errors="replace")
+            soup = BeautifulSoup(html_text, "lxml")
+            tables = soup.find_all("table")
+            if not tables:
+                return 0
+
+            parsed_rows: List[Dict[str, Any]] = []
+            for tb in tables:
+                trs = tb.find_all("tr")
+                if len(trs) < 2:
+                    continue
+                hdr = [c.get_text(strip=True) for c in trs[0].find_all(["th", "td"])]
+                if "日期" not in "".join(hdr) or ("籌碼集中度" not in "".join(hdr) and "大戶" not in "".join(hdr)):
+                    continue
+                for tr in trs[1:weeks + 2]:
+                    tds = [c.get_text(strip=True).replace("%", "").replace(",", "") for c in tr.find_all("td")]
+                    if len(tds) < 4:
+                        continue
+                    raw_dt = tds[0].replace("/", "-")
+                    if not re.match(r"^\d{4}-\d{2}-\d{2}$", raw_dt):
+                        continue
+                    try:
+                        conc_pct = float(tds[1])  # 400張以上籌碼集中度 (外資+大戶)
+                        small_est = max(0.0, round(100.0 - conc_pct, 4))
+                    except ValueError:
+                        continue
+                    parsed_rows.append({
+                        "date": raw_dt,
+                        "number": clean,
+                        "large_400_pct": round(conc_pct, 4),
+                        "large_1000_pct": round(conc_pct, 4),
+                        "small_10_pct": small_est,
+                        "small_20_pct": small_est,
+                        "total_shareholders": 0,
+                        "source": "histock_weekly",
+                    })
+                if parsed_rows:
+                    break
+
+            if not parsed_rows:
+                return 0
+
+            # INSERT IGNORE 確保官方 tdcc_opendata 既有紀錄不被覆寫
+            sql_ignore = text("""
+                INSERT IGNORE INTO `stock_tdcc_weekly_summary` (
+                    date, number, large_400_pct, large_1000_pct, small_10_pct, small_20_pct, total_shareholders, source
+                ) VALUES (
+                    :date, :number, :large_400_pct, :large_1000_pct, :small_10_pct, :small_20_pct, :total_shareholders, :source
+                )
+            """)
+            with self.sql.engine.begin() as conn:
+                conn.execute(sql_ignore, parsed_rows)
+            return len(parsed_rows)
+        except Exception as e:
+            logger.warning(f"補齊 {clean} 集保歷史週表失敗: {e}")
+            return 0
+
+    def get_or_fetch_history(self, ticker: str, weeks: int = 12) -> List[Dict[str, Any]]:
+        """
+        讀取指定個股近 weeks 週之真實集保大戶與散戶持股比例序列（優先 stock_tdcc_weekly_summary，備援合併 stock_shareholder_distribution）。
+        """
+        clean = str(ticker or "").strip().upper().replace(".TWO", "").replace(".TW", "").strip()
+        if not clean:
+            return []
+
+        def _load_from_db() -> List[Dict[str, Any]]:
+            by_date: Dict[str, Dict[str, Any]] = {}
+            with self.sql.engine.connect() as conn:
+                rows_old = conn.execute(
+                    text("""
+                        SELECT date, class_15_ratio, class_1_to_5_ratio, total_shareholders
+                        FROM stock_shareholder_distribution
+                        WHERE number = :num
+                        ORDER BY date DESC
+                        LIMIT :lim
+                    """),
+                    {"num": clean, "lim": weeks},
+                ).fetchall()
+                for r in rows_old:
+                    d_str = r[0].strftime("%Y-%m-%d") if hasattr(r[0], "strftime") else str(r[0])
+                    by_date[d_str] = {
+                        "date": d_str,
+                        "large_pct": round(float(r[1] or 0.0), 2),
+                        "small_pct": round(float(r[2] or 0.0), 2),
+                        "total_shareholders": int(r[3] or 0),
+                    }
+
+                rows_sum = conn.execute(
+                    text("""
+                        SELECT date, large_400_pct, large_1000_pct, small_10_pct, small_20_pct, total_shareholders, source
+                        FROM stock_tdcc_weekly_summary
+                        WHERE number = :num
+                        ORDER BY date DESC
+                        LIMIT :lim
+                    """),
+                    {"num": clean, "lim": weeks},
+                ).fetchall()
+                for r in rows_sum:
+                    d_str = r[0].strftime("%Y-%m-%d") if hasattr(r[0], "strftime") else str(r[0])
+                    l400 = float(r[1] or 0.0)
+                    l1000 = float(r[2] or 0.0)
+                    s10 = float(r[3] or 0.0)
+                    s20 = float(r[4] or 0.0)
+                    by_date[d_str] = {
+                        "date": d_str,
+                        "large_pct": round(l400 if l400 > 0 else l1000, 2),
+                        "small_pct": round(s10 if s10 > 0 else s20, 2),
+                        "total_shareholders": int(r[5] or 0),
+                    }
+            return [by_date[k] for k in sorted(by_date.keys())[-weeks:]]
+
+        records = _load_from_db()
+        if len(records) < 4:
+            added = self.backfill_ticker_history_from_web(clean, weeks=weeks)
+            if added > 0:
+                records = _load_from_db()
+        return records
+
+    def run(self) -> bool:
+        """下載並解析更新全市場最新集保股權分散表"""
         if self.download_csv():
-            self.parse_and_save()
+            return self.parse_and_save()
+        return False
 
 if __name__ == "__main__":
     manager = TDCCDistributionManager()

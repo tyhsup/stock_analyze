@@ -24,11 +24,11 @@ class StockService:
         self.chart = stock_chart.chart_create()
         self.us_mgr = USStockInvestorManager()
         self.tpex_mgr = TPExInvestorManager()
-        
+
         # 使用全局單例 StockCostManager 的 Session 以避免 429
         self.cost_mgr = StockCostManager()
         self.yf_session = self.cost_mgr.curl_session
-        
+
         # requests session 保留給 web scraping 使用
         self.session = requests.Session()
         self.session.headers.update({
@@ -39,11 +39,11 @@ class StockService:
         """將大數字轉換為常用商業單位 (M/B/T)。"""
         if num is None or pd.isna(num):
             return ""
-        
+
         abs_num = abs(num)
         if abs_num == 0:
             return "0"
-        
+
         # 無論幣別，統一使用英文商業單位 (M/B/T)
         if abs_num >= 1e12:
             return f"{num/1e12:.2f}T"
@@ -73,7 +73,7 @@ class StockService:
         number = str(number).strip()
         if not number.isdigit():
             return ''
-            
+
         try:
             with self.sql_op.engine.connect() as conn:
                 # 1. 第一優先：檢查本地資料庫 (使用精確匹配避免權證干擾)
@@ -86,12 +86,12 @@ class StockService:
                     if existing.endswith('.TW'): return '.TW'
         except Exception as e:
             logger.debug(f"DB Suffix resolution failed for {number}: {e}")
-            
+
         # 2. 第二優先：代碼規則過濾 (台股代碼 4 碼且開頭為 3, 4, 5, 6, 8 多為上櫃)
         # 這種靜態規則可以減少 90% 的 Ticker 初始化請求
         if len(number) == 4 and number[0] in '34568':
             return '.TWO'
-            
+
         # 3. 第三優先：Yahoo Finance 最後驗證 (僅在絕對必要時執行)
         for suffix in ['.TW', '.TWO']:
             try:
@@ -100,18 +100,18 @@ class StockService:
                 if not ticker.history(period="1d").empty:
                     return suffix
             except: continue
-            
+
         return '.TW'
 
     def _get_ai_predictions(self, symbol: str, days: int = 120) -> dict:
         """取的 AI 預測結果，實作 Lazy Evaluation 快取機制，並回傳歷史軌跡"""
         today_str = datetime.now().strftime('%Y-%m-%d')
         result_dict = {'cached': False, 'historical': [], 'latest': None}
-        
+
         # 1. 取得歷史預測軌跡 (讀取過去N天的 pred_day_1 作為軌跡點)
         hist_query = text("""
-            SELECT date, pred_day_1, trend_probability 
-            FROM stock_ai_predictions 
+            SELECT date, pred_day_1, trend_probability
+            FROM stock_ai_predictions
             WHERE symbol = :sys AND date >= DATE_SUB(:dt, INTERVAL :days DAY)
             ORDER BY date ASC
         """)
@@ -141,7 +141,7 @@ class StockService:
                     return result_dict
         except Exception as e:
             logger.warning(f"Failed to read AI cache: {e}")
-            
+
         # 若無當日快取，進行即時推論
         logger.info(f"AI Prediction Cache Miss for {symbol}. Running model inference...")
         try:
@@ -154,14 +154,14 @@ class StockService:
                 insert_query = text("""
                     INSERT INTO stock_ai_predictions (symbol, date, pred_day_1, pred_day_2, pred_day_3, pred_day_4, pred_day_5, trend_probability)
                     VALUES (:sys, :dt, :p1, :p2, :p3, :p4, :p5, :prob)
-                    ON DUPLICATE KEY UPDATE 
+                    ON DUPLICATE KEY UPDATE
                         pred_day_1=VALUES(pred_day_1), pred_day_2=VALUES(pred_day_2), pred_day_3=VALUES(pred_day_3),
                         pred_day_4=VALUES(pred_day_4), pred_day_5=VALUES(pred_day_5), trend_probability=VALUES(trend_probability)
                 """)
                 with self.sql_op.engine.begin() as conn:
                     conn.execute(insert_query, {
                         'sys': symbol, 'dt': today_str,
-                        'p1': float(preds[0]), 'p2': float(preds[1]), 'p3': float(preds[2]), 
+                        'p1': float(preds[0]), 'p2': float(preds[1]), 'p3': float(preds[2]),
                         'p4': float(preds[3]), 'p5': float(preds[4]), 'prob': float(prob)
                     })
                 result_dict['latest'] = {
@@ -171,33 +171,33 @@ class StockService:
                 return result_dict
         except Exception as e:
             logger.error(f"AI Model Inference failed for {symbol}: {e}")
-            
+
         return result_dict
 
     def _get_twse_cli_info(self, symbol: str) -> dict:
         """內部方法：透過 twse-cli 取得台股基本指標，並使用快取避免頻繁執行 subprocess"""
         cache_key = "twse_cli_bwibbu_all"
         all_stocks = cache.get(cache_key)
-        
+
         if not all_stocks:
             # 找到 Django 專案上層的 twse-cli-v2 目錄
             import platform
             base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
             cli_ext = ".exe" if platform.system() == "Windows" else ""
             cli_path = os.path.join(base_dir, "twse-cli-v2", "bin", f"twse-cli{cli_ext}")
-            
+
             if not os.path.exists(cli_path):
                 if platform.system() == "Windows" and os.path.exists(r"e:\Infinity\mydjango\twse-cli-v2\bin\twse-cli.exe"):
                     cli_path = r"e:\Infinity\mydjango\twse-cli-v2\bin\twse-cli.exe"
                 else:
                     cli_path = None
-                    
+
             if not cli_path or not os.path.exists(cli_path):
                 logger.warning("twse-cli 在當前環境中未找到二進位執行檔，跳過 CLI 抓取。")
                 return {}
-                
+
             cmd = [cli_path, "exchange-report", "list-exchangereport-3", "--agent"]
-            
+
             try:
                 process = subprocess.run(cmd, capture_output=True, text=True, check=True, encoding="utf-8")
                 parsed = json.loads(process.stdout)
@@ -207,7 +207,7 @@ class StockService:
                     all_stocks = parsed
                 else:
                     all_stocks = []
-                
+
                 if all_stocks:
                     cache.set(cache_key, all_stocks, 3600)  # 快取 1 小時
             except Exception as e:
@@ -222,7 +222,7 @@ class StockService:
                         return float(val) if val and str(val).strip() not in ["", "-"] else None
                     except:
                         return None
-                        
+
                 return {
                     'pe': safe_float(target_stock.get('PEratio')),
                     'pb': safe_float(target_stock.get('PBratio')),
@@ -235,25 +235,25 @@ class StockService:
         cache_key = "tpex_cli_peratio_all"
         all_stocks = cache.get(cache_key)
         print(f"DEBUG_TPEX: entering with symbol='{symbol}', cache_status={'hit' if all_stocks else 'miss'}")
-        
+
         if not all_stocks:
             import platform
             base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
             cli_ext = ".exe" if platform.system() == "Windows" else ""
             cli_path = os.path.join(base_dir, "tpex-cli", "bin", f"tpex-pp-cli{cli_ext}")
-            
+
             if not os.path.exists(cli_path):
                 if platform.system() == "Windows" and os.path.exists(r"e:\Infinity\mydjango\tpex-cli\bin\tpex-pp-cli.exe"):
                     cli_path = r"e:\Infinity\mydjango\tpex-cli\bin\tpex-pp-cli.exe"
                 else:
                     cli_path = None
-                    
+
             if not cli_path or not os.path.exists(cli_path):
                 logger.warning("tpex-cli 在當前環境中未找到二進位執行檔，跳過 CLI 抓取。")
                 return {}
-                
+
             cmd = [cli_path, "tpex-mainboard-peratio-analysis", "list", "--agent"]
-            
+
             try:
                 process = subprocess.run(cmd, capture_output=True, text=True, check=True, encoding="utf-8")
                 parsed = json.loads(process.stdout)
@@ -263,7 +263,7 @@ class StockService:
                     all_stocks = parsed
                 else:
                     all_stocks = []
-                
+
                 if all_stocks:
                     cache.set(cache_key, all_stocks, 3600)  # 快取 1 小時
             except Exception as e:
@@ -280,7 +280,7 @@ class StockService:
                         return float(val) if val and str(val).strip() not in ["", "-", "N/A"] else None
                     except:
                         return None
-                        
+
                 return {
                     'pe': safe_float(target_stock.get('PriceEarningRatio')),
                     'pb': safe_float(target_stock.get('PriceBookRatio')),
@@ -313,9 +313,9 @@ class StockService:
         elif ".TW" in number or ".TWO" in number:
             valuation_symbol = number
             currency = 'TWD'
-        
+
         is_tw = (currency == 'TWD')
-        
+
         result = {
             'number': number,
             'valuation_symbol': valuation_symbol,
@@ -353,7 +353,7 @@ class StockService:
             table_name = 'stock_cost' if is_tw else 'stock_cost_us'
             # 1. 載入歷史股價
             historical_data_db, historical_date = StockUtils.load_data_c(table_name, number)
-            
+
             # --- OTC Fallback Optimization: If no data for '2330', try '2330.TW' or '2330.TWO' ---
             if historical_data_db.empty and is_tw and valuation_symbol != number:
                 logger.info(f"DB Miss for {number}, trying valuation_symbol {valuation_symbol}")
@@ -365,14 +365,14 @@ class StockService:
                 historical_data.index = pd.to_datetime(historical_data.index)
                 historical_data = historical_data.tail(days)
                 result['historical_data'] = historical_data
-            
+
             # 2. 備案：從 yfinance 抓取
             if result['historical_data'].empty:
                 yf_symbol = valuation_symbol
                 try:
                     ticker_obj = yf.Ticker(yf_symbol, session=self.yf_session)
                     yf_data = ticker_obj.history(period=f"{days}d")
-                    
+
                     if yf_data.empty and is_tw and ".TW" in yf_symbol:
                         # OTC Fallback: Try .TWO suffix if .TW returns nothing
                         otc_symbol = yf_symbol.replace(".TW", ".TWO")
@@ -383,13 +383,13 @@ class StockService:
                             yf_symbol = otc_symbol
                             valuation_symbol = otc_symbol
                             result['valuation_symbol'] = otc_symbol
-                    
+
                     if not yf_data.empty:
                         if yf_data.index.tz is not None:
                             yf_data.index = yf_data.index.tz_convert(None)
                         ohlcv_cols = [c for c in ['Open', 'High', 'Low', 'Close', 'Volume'] if c in yf_data.columns]
                         result['historical_data'] = yf_data[ohlcv_cols]
-                        
+
                         # PERSISTENCE: Save live fetch to DB immediately
                         try:
                             upload_df = yf_data.reset_index().rename(columns={'Date': 'Date', 'index': 'Date'})
@@ -398,35 +398,36 @@ class StockService:
                             logger.info(f"Persisted live yfinance data for {valuation_symbol} to {table_name}")
                         except Exception as e_save:
                             logger.warning(f"Failed to persist live data for {valuation_symbol}: {e_save}")
-                            
+
                 except Exception as e_yf:
                     logger.warning(f"yfinance fallback failed for {yf_symbol}: {e_yf}")
 
             # NEW: Trigger refresh even if data is present (to update stale records)
+            stale_refresh_triggered = False
             try:
                 # 在執行特徵抓取與繪圖前，確保資料是最新的
-                trigger_refresh_if_stale(valuation_symbol, is_tw, self.sql_op.engine)
+                stale_refresh_triggered = bool(trigger_refresh_if_stale(valuation_symbol, is_tw, self.sql_op.engine))
             except Exception as e_trigger:
                 logger.warning(f"Refresh trigger failed for {valuation_symbol}: {e_trigger}")
-                
+
             # 2.5 獲取股票分割資訊 (Lazy Loading + 7天 TTL 快取)
             splits_df = pd.DataFrame()
             try:
                 splits_df = self.cost_mgr.fetch_and_cache_splits(valuation_symbol)
             except Exception as e_splits:
                 logger.warning(f"獲取 {valuation_symbol} 股票分割失敗: {e_splits}")
-            
+
             result['splits_data'] = splits_df.to_dict('records') if (splits_df is not None and not splits_df.empty) else []
 
             # 3. 生成圖表、技術指標與 AI 預測
             ai_pred = self._get_ai_predictions(valuation_symbol)
             result['ai_prediction'] = ai_pred
-            
+
             if not result['historical_data'].empty:
                 try:
                     result['kline_json'] = self.chart.kline_apex(
-                        result['historical_data'], 
-                        symbol=number, 
+                        result['historical_data'],
+                        symbol=number,
                         ai_pred=ai_pred,
                         splits_data=splits_df
                     )
@@ -457,7 +458,7 @@ class StockService:
                         match = re.search(r'<title>(.*?)\s*\(.*?\)\s*Stock Price', resp.text)
                         if match: return match.group(1).strip()
                         match = re.search(r'<h1>(.*?)<\/h1>', resp.text)
-                        if match: 
+                        if match:
                             txt = match.group(1).split('(')[0].strip()
                             if txt: return txt
                 except: pass
@@ -485,7 +486,7 @@ class StockService:
                     'gross_margin': None, 'revenue_growth': None, 'fiftyTwoWeekHigh': None,
                     'data_source': data_source
                 }
-                
+
                 # Naming Fallback for TW stocks if yfinance info is empty
                 if is_tw:
                     # Specific override for known misclassifications in this DB environment
@@ -494,7 +495,7 @@ class StockService:
                          fin_summary['short_name'] = '三福化'
                     elif clean_num == '6138' and is_mangled(fin_summary['short_name']):
                          fin_summary['short_name'] = '茂達'
-                         
+
                     if fin_summary['short_name'] == valuation_symbol or is_mangled(fin_summary['short_name']):
                         try:
                             # Exact match or specific zero-padding instead of broad LIKE
@@ -506,7 +507,7 @@ class StockService:
                                     fin_summary['short_name'] = row_sw[0]
                                 else:
                                     # Fallback to investor table but filter out warrants
-                                    row_name = conn.execute(text("SELECT 證券名稱 FROM stock_investor WHERE number IN :nums AND 證券名稱 IS NOT NULL"), 
+                                    row_name = conn.execute(text("SELECT 證券名稱 FROM stock_investor WHERE number IN :nums AND 證券名稱 IS NOT NULL"),
                                                            {"nums": tuple(cands)}).fetchall()
                                     for r in row_name:
                                         n = str(r[0]).strip()
@@ -532,9 +533,9 @@ class StockService:
                     table_cost = 'stock_cost' if is_tw else 'stock_cost_us'
                     # Only look at the last 365 days to avoid stale extreme values or bad historical data
                     query_52w = text(f"""
-                        SELECT MAX(High) 
-                        FROM {table_cost} 
-                        WHERE number = :num 
+                        SELECT MAX(High)
+                        FROM {table_cost}
+                        WHERE number = :num
                         AND Date >= DATE_SUB((SELECT MAX(Date) FROM {table_cost} WHERE number = :num), INTERVAL 1 YEAR)
                     """)
                     with self.sql_op.engine.connect() as conn:
@@ -549,12 +550,12 @@ class StockService:
                     mc = info.get('marketCap')
                     if mc:
                         fin_summary['marketCap'] = self.format_large_number(mc, currency)
-                    
+
                     # If local DB failed, fallback to info for 52W High
                     if not fin_summary['fiftyTwoWeekHigh']:
                         yh = info.get('fiftyTwoWeekHigh')
                         if yh: fin_summary['fiftyTwoWeekHigh'] = round(float(yh), 2)
-                        
+
                 except Exception as e_info:
                     logger.warning(f"yfinance info fetch error (possibly 429) for {valuation_symbol}: {e_info}")
 
@@ -565,17 +566,17 @@ class StockService:
                         if is_tw:
                             clean_sym = valuation_symbol.replace('.TWO', '').replace('.TW', '')
                             df_cap = pd.read_sql(f"SELECT amount FROM financial_raw_tw WHERE symbol='{clean_sym}' AND item_name IN ('普通股股本', '股本') ORDER BY year DESC, quarter DESC LIMIT 1", self.sql_op.engine)
-                            
+
                             if not df_cap.empty:
                                 raw_amount = float(df_cap.iloc[0]['amount'])
-                                
+
                                 # Candidates: Unit vs Thousand
                                 shares_unit = raw_amount / 10
                                 shares_thousand = (raw_amount * 1000) / 10
-                                
+
                                 # Use yfinance sharesOutstanding as magnitude reference
                                 yf_shares = info.get('sharesOutstanding') or info.get('impliedSharesOutstanding')
-                                
+
                                 final_shares = 0
                                 if yf_shares:
                                     # Magnitude match: pick candidate closer to yfinance shares count
@@ -589,7 +590,7 @@ class StockService:
                                     # Hard Sanity for 2330.TW (TSMC scale)
                                     if clean_sym == '2330' and final_shares < 1e10:
                                         final_shares *= 1000
-                                
+
                                 if final_shares > 0:
                                     calc_mc = curr_price * final_shares
                                     fin_summary['marketCap'] = self.format_large_number(calc_mc, currency)
@@ -632,12 +633,12 @@ class StockService:
                         else:
                             df_pivot = df_fin.pivot_table(index=['year', 'quarter'], columns='item_name', values='amount', aggfunc='first').reset_index()
                             df_pivot = df_pivot.sort_values(['year', 'quarter'], ascending=[False, False])
-                            
+
                             # Detection of incomplete TTM data
                             num_q = len(df_pivot)
                             if num_q < 4:
                                 fin_summary['data_status'] = f"Partial ({num_q} Quarters)"
-                            
+
                             # Restore missing variable and keys
                             latest = df_pivot.iloc[0]
                             # Standard TW Mapping Keys (with mangled string fallbacks)
@@ -645,10 +646,10 @@ class StockService:
                             tw_gross_keys = ['營業毛利（毛損）', '營業毛利', 'Gross Margin', 'Gross Profit', '營業利益（損失）', '營業利益', 'Operating profit', '~Q]l^', '~Q]l^']
                             tw_eps_keys = ['基本每股盈餘', '每股盈餘', 'EPS', 'EjCj', '򥻨CѬվl']
                             tw_ni_keys = ['本期淨利（淨損）', '本期淨利', 'Net Income', 'bQ]bl^', 'bQ]bl^']
-                            
+
                             # Space-insensitive column mapping
                             col_map = {str(c).strip(): c for c in df_pivot.columns}
-                            
+
                             def get_tw_match_robust(keys):
                                 # 1. Try exact matches via col_map
                                 for k in keys:
@@ -664,9 +665,9 @@ class StockService:
                             gross = get_tw_match_robust(tw_gross_keys)
                             eps_val = get_tw_match_robust(tw_eps_keys)
                             if eps_val: eps_val /= 1000 # EPS is already in units, not thousands
-                            
+
                             ni_val = get_tw_match_robust(tw_ni_keys)
-                            
+
                             # For Equity and Capital, also use robust search
                             def get_exact_or_stripped(keys):
                                 for k in keys:
@@ -674,11 +675,11 @@ class StockService:
 
                             equity = get_exact_or_stripped(['權益總額', '權益總計', '歸屬於母公司業主之權益總計'])
                             capital = get_exact_or_stripped(['普通股股本', '股本'])
-                            
+
                             gross_margin = (gross / rev * 100) if gross and rev else None
                             # BPS = Equity / (Capital / 10)
                             bps = (equity / (capital / 10)) if equity and capital else None
-                            
+
                             # Aggregated TTM for EPS and ROE (using robust columns)
                             # Threshold check to detect YTD/Annual totals vs quarterly
                             def get_ttm_tw(df, col_name):
@@ -698,7 +699,7 @@ class StockService:
                                     break
                             if not eps_ttm and eps_val:
                                 eps_ttm = eps_val * 4
-                            
+
                             ni_ttm = None
                             for k in tw_ni_keys:
                                 if k in col_map:
@@ -706,7 +707,7 @@ class StockService:
                                     break
                             if not ni_ttm and ni_val:
                                 ni_ttm = ni_val * 4
-                                
+
                             roe = (ni_ttm / equity * 100) if ni_ttm and equity else None
 
                             try:
@@ -724,13 +725,13 @@ class StockService:
                                         rev_growth = ((rev / (prev_y_rev * 1000)) - 1) * 100
                             except:
                                 rev_growth = None
-                                
+
                             # Assign to fin_summary with info fallbacks
-                            if eps_ttm: 
+                            if eps_ttm:
                                 fin_summary['eps'] = round(float(eps_ttm), 2)
                             if not fin_summary.get('eps') and 'trailingEps' in info:
                                 fin_summary['eps'] = round(float(info['trailingEps']), 2)
-                                
+
                             if bps: fin_summary['book_value'] = round(float(bps), 2)
                             if not fin_summary.get('book_value') and 'bookValue' in info:
                                 fin_summary['book_value'] = round(float(info['bookValue']), 2)
@@ -738,37 +739,37 @@ class StockService:
                             if roe: fin_summary['roe'] = round(float(roe), 2)
                             if not fin_summary.get('roe') and 'returnOnEquity' in info:
                                 fin_summary['roe'] = round(float(info['returnOnEquity']) * 100, 2)
-                            
-                            if gross_margin: 
+
+                            if gross_margin:
                                 fin_summary['gross_margin'] = round(float(gross_margin), 2)
                             if not fin_summary.get('gross_margin') and 'grossMargins' in info:
                                 fin_summary['gross_margin'] = round(float(info['grossMargins']) * 100, 2)
 
-                            if rev_growth: 
+                            if rev_growth:
                                 fin_summary['revenue_growth'] = round(float(rev_growth), 2)
                             if not fin_summary.get('revenue_growth') and 'revenueGrowth' in info:
                                 fin_summary['revenue_growth'] = round(float(info['revenueGrowth']) * 100, 2)
-                            
+
                             # Calculate PE and PB if we have current price
                             current_price = None
                             if not result['historical_data'].empty:
                                 current_price = result['historical_data']['Close'].iloc[-1]
-                            
+
                             if current_price:
                                 if not fin_summary.get('eps') and 'trailingEps' in info:
                                     fin_summary['eps'] = round(float(info['trailingEps']), 2)
-                                
+
                                 final_eps = fin_summary.get('eps')
                                 if not fin_summary.get('pe'):
                                     if current_price and final_eps and final_eps > 0:
                                         fin_summary['pe'] = round(current_price / final_eps, 2)
                                     elif 'trailingPE' in info:
                                         fin_summary['pe'] = round(float(info['trailingPE']), 2)
-                                        
+
                                 if not fin_summary.get('pb'):
                                     if current_price and bps and bps > 0:
                                         fin_summary['pb'] = round(current_price / bps, 2)
-                                    
+
                             # 4. Market Cap Calculation (Shares * Price)
                             # Final Dynamic Calculation for PE/PB is handled below
                     else:
@@ -780,15 +781,15 @@ class StockService:
                             else:
                                 df_pivot = df_fin_us.pivot_table(index=['year', 'quarter'], columns='item_name', values='amount', aggfunc='first').reset_index()
                                 df_pivot = df_pivot.sort_values(['year', 'quarter'], ascending=[False, False])
-                                
+
                                 # Detection of incomplete TTM data
                                 num_q = len(df_pivot)
                                 if num_q < 4:
                                     fin_summary['data_status'] = f"Partial ({num_q} Quarters)"
-                                    
+
                                 latest = df_pivot.iloc[0]
                                 recent_4 = df_pivot.iloc[:4]
-                                
+
                                 # US SEC Mapping for Common Metrics
                                 def get_first_match(series, keys):
                                     for k in keys:
@@ -862,7 +863,7 @@ class StockService:
                                         # fallback to yfinance info
                                         gm = info.get('grossMargins')
                                         if gm: fin_summary['gross_margin'] = round(float(gm) * 100, 2)
-                                    
+
                                     # Special for Financials/Services: if still no GM, but we have Revenue, assume 100% or high proxy
                                     if fin_summary['gross_margin'] is None:
                                         if any(k in latest for k in ['NetInterestIncome', 'InterestIncome', 'NoninterestIncome']):
@@ -874,7 +875,7 @@ class StockService:
                                 # 5. Revenue Growth (DB-First)
                                 try:
                                     latest_rev = get_first_match(latest, rev_keys)
-                                    if len(df_pivot) >= 5: 
+                                    if len(df_pivot) >= 5:
                                         prev_rev = get_first_match(df_pivot.iloc[4], rev_keys)
                                         if latest_rev and prev_rev and prev_rev != 0:
                                             fin_summary['revenue_growth'] = round(((latest_rev / prev_rev) - 1) * 100, 2)
@@ -890,7 +891,7 @@ class StockService:
                                     eps_val = info.get('trailingEps')
                                     if eps_val: fin_summary['eps'] = round(eps_val, 2)
                                 # Fallbacks handled by magnitude cross-check above
-                                
+
                                 if not fin_summary['roe'] and info.get('returnOnEquity'):
                                     fin_summary['roe'] = round(info['returnOnEquity'] * 100, 2)
                                 if not fin_summary['gross_margin'] and info.get('grossMargins'):
@@ -919,7 +920,7 @@ class StockService:
                 # FIXED: Keep as None to allow template default/logic to work correctly (avoids "--%" error)
                 for key in ['eps', 'pe', 'pb', 'roe', 'gross_margin', 'revenue_growth', 'book_value']:
                     if fin_summary.get(key) is None:
-                        pass 
+                        pass
                 if not fin_summary.get('marketCap'):
                     pass
 
@@ -944,7 +945,7 @@ class StockService:
                             db_name = name_row.iloc[0]['name']
                             if not is_mangled(db_name):
                                 fin_summary['short_name'] = db_name
-                        
+
                         # 2. Try stock_investor fallback
                         if is_mangled(fin_summary.get('short_name')):
                             inv_row = pd.read_sql(text("SELECT * FROM stock_investor WHERE number LIKE :num LIMIT 1"), self.sql_op.engine, params={"num": f"%{clean_no}%"})
@@ -952,7 +953,7 @@ class StockService:
                                 cand = inv_row.iloc[0, 2]
                                 if not is_mangled(cand):
                                     fin_summary['short_name'] = cand
-                        
+
                         # 3. Last resort: use longName or shortName from yfinance info if available
                         if is_mangled(fin_summary.get('short_name')):
                             # Header Name Resolution Refined
@@ -960,25 +961,25 @@ class StockService:
                                 short_name = name_db or info.get('shortName') or info.get('longName') or number
                             else:
                                 short_name = info.get('longName') or info.get('shortName') or number
-                            
+
                             # Check for mangled names (like warrant strings in yfinance)
                             if is_mangled(short_name) and is_tw:
                                 if name_db: short_name = name_db
                                 else: short_name = number # Fallback to number instead of warrant string
                             fin_summary['short_name'] = short_name
-                        
+
                         # 4. Final scraping fallback if still mangled
                         if is_mangled(fin_summary.get('short_name')):
                             scraped = scrape_name_fallback(valuation_symbol)
                             if scraped and not is_mangled(scraped):
                                 fin_summary['short_name'] = scraped
-                        
+
                         # 5. Absolute fallback
                         if is_mangled(fin_summary.get('short_name')):
                             fin_summary['short_name'] = clean_no
                     except:
                         pass
-                
+
                 # --- TWSE-CLI Integration: 即時可借券賣出股數 (僅台股) ---
                 if is_tw:
                     try:
@@ -992,10 +993,10 @@ class StockService:
                         fin_summary['sbl_volume'] = None
 
                 result['financial_summary'] = fin_summary
-                
+
             except Exception as e:
                 logger.error(f"Failed to fetch financial summary: {e}")
-                
+
             # --- Integration: Add Latest Fair Value Result ---
             try:
                 # Attempt to get cached valuation or perform a quick estimate
@@ -1020,22 +1021,24 @@ class StockService:
         is_tw_valuation = valuation_symbol.endswith('.TW') or valuation_symbol.endswith('.TWO')
         if is_tw_valuation:
             try:
-                investor_data_raw = self.sql_op.get_latest_investor_data(days + 30)
-                if investor_data_raw.empty:
-                    self.tpex_mgr.update_all_tpex_investors()
-                    investor_data_raw = self.sql_op.get_latest_investor_data(days + 30)
-
-                invest_df = StockUtils.transfer_numeric(investor_data_raw)
                 clean_target_num = str(number).replace('.TWO', '').replace('.TW', '').strip()
-                ticker_investor = self.chart.get_investor(invest_df, clean_target_num, days)
-                
-                if ticker_investor.empty and clean_target_num != number:
-                    ticker_investor = self.chart.get_investor(invest_df, str(number).strip(), days)
-                
+                ticker_raw = self.sql_op.get_latest_investor_data(days + 30, ticker=clean_target_num)
+                if ticker_raw.empty:
+                    self.tpex_mgr.update_all_tpex_investors()
+                    ticker_raw = self.sql_op.get_latest_investor_data(days + 30, ticker=clean_target_num)
+
+                ticker_df_clean = StockUtils.transfer_numeric(ticker_raw) if not ticker_raw.empty else pd.DataFrame()
+                ticker_investor = self.chart.get_investor(ticker_df_clean, clean_target_num, days) if not ticker_df_clean.empty else pd.DataFrame()
+
+                if ticker_investor.empty and clean_target_num != number and not ticker_df_clean.empty:
+                    ticker_investor = self.chart.get_investor(ticker_df_clean, str(number).strip(), days)
+
                 if not ticker_investor.empty:
                     result['investor_json'] = self.chart.investor_apex(ticker_investor, symbol=number)
                     result['investor_tw_json'] = self.chart.investor_tw_summary_apex(ticker_investor, symbol=number)
-                
+
+                market_10d_raw = self.sql_op.get_latest_investor_data(10)
+                invest_df = StockUtils.transfer_numeric(market_10d_raw) if not market_10d_raw.empty else pd.DataFrame()
                 if not invest_df.empty:
                     investor_H_df, investor_T_df = self.chart.last_investor_H_T(invest_df, 10)
                     buysell_cols = [c for c in ['外陸資買賣超股數(不含外資自營商)', '投信買賣超股數', '自營商買賣超股數(自行買賣)', '自營商買賣超股數(避險)'] if c in investor_H_df.columns]
@@ -1059,7 +1062,7 @@ class StockService:
 
         # 4. Final step: return results
         result['financial_summary'] = fin_summary
-        
+
         # Auto-trigger refresh if data is incomplete (<4 quarters)
         if fin_summary.get('data_status'):
             try:
@@ -1076,5 +1079,7 @@ class StockService:
             except Exception as e_ar:
                 logger.warning(f"Auto-refresh trigger error for {valuation_symbol}: {e_ar}")
 
-        cache.set(cache_key, result, 3600)
+        # 若偵測到過期並已啟動背景更新，採用 15 秒過渡期短 TTL（Cache-Aside 防擊穿且避免 1 小時鎖死舊資料）
+        cache_ttl = 15 if stale_refresh_triggered else 3600
+        cache.set(cache_key, result, cache_ttl)
         return result

@@ -2,7 +2,7 @@
 data_freshness.py — Check whether MySQL data is stale and trigger updates.
 
 Priority (as instructed):
-1. OHLCV → stock_cost.py (StockCostManager)  
+1. OHLCV → stock_cost.py (StockCostManager)
 2. TW Investor/Chips → stock_investor.py (StockInvestorManager via Selenium)
 3. US Institutional → stock_investor_us.py (Stockzoa + yfinance fallback)
 4. Financial ratios → yfinance (last resort)
@@ -100,40 +100,136 @@ def check_ohlcv_freshness(engine, ticker: str, is_tw: bool) -> tuple[bool, str |
     return False, None
 
 
+def _get_taipei_now() -> datetime:
+    """取得台灣標準時間 (Asia/Taipei, UTC+8) 之當前時間，避免容器 UTC 時區造成盤後判斷偏差。"""
+    from datetime import timezone
+    return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
+
+
+def resolve_is_otc(engine, ticker: str) -> bool:
+    """
+    依資料庫 stocks_tw 與 stock_table_tw 精確判斷台股代號是否為上櫃 (OTC) 股票，
+    取代過往錯誤以字首 '34568' 猜測導致上市股 (如 4755.TW, 3008.TW) 誤觸發 TPEx 爬蟲之問題。
+    """
+    raw = str(ticker or "").strip().upper()
+    if raw.endswith(".TWO"):
+        return True
+    clean_sym = raw.replace(".TWO", "").replace(".TW", "").strip()
+    if not clean_sym:
+        return False
+
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT market FROM stocks_tw WHERE symbol = :sym LIMIT 1"),
+                {"sym": clean_sym},
+            ).fetchone()
+            if row and row[0]:
+                mkt = str(row[0]).strip().lower()
+                if mkt in ("otc", "two", "tpex", "上櫃"):
+                    return True
+                if mkt in ("sii", "tw", "twse", "上市"):
+                    return False
+
+            row2 = conn.execute(
+                text("SELECT `市場別` FROM stock_table_tw WHERE `有價證卷代號` = :sym LIMIT 1"),
+                {"sym": clean_sym},
+            ).fetchone()
+            if row2 and row2[0]:
+                mkt2 = str(row2[0]).strip()
+                if "上櫃" in mkt2 or "OTC" in mkt2.upper():
+                    return True
+                if "上市" in mkt2:
+                    return False
+    except Exception as e:
+        logger.warning(f"resolve_is_otc DB lookup failed for {ticker}: {e}")
+
+    return raw.endswith(".TWO")
+
+
+def invalidate_chip_caches(ticker: str | None = None) -> None:
+    """
+    當籌碼或融資融券資料背景更新完成後，配合短時互斥鎖安全清理對應之 Redis 快取，
+    防止 StockService 或 /chips/ 產業資金流向長時間鎖定舊版快取結果。
+    """
+    try:
+        from django.core.cache import cache
+        lock_key = f"chip_cache_inv_lock:{(ticker or 'ALL').upper()}"
+        if not cache.add(lock_key, "1", timeout=3):
+            return
+        try:
+            common_days = (5, 10, 15, 20, 30, 60, 90, 120, 180, 250, 365)
+            if ticker:
+                raw = str(ticker).strip().upper()
+                clean = raw.replace(".TWO", "").replace(".TW", "").strip()
+                variants = {raw, clean, f"{clean}.TW", f"{clean}.TWO"}
+                keys_to_del = [f"stock_data_{v}_{d}" for v in variants if v for d in common_days]
+                cache.delete_many(keys_to_del)
+
+            # 同步清除產業資金流向與籌碼雙表聚合快取
+            ind_keys = [
+                f"industry_flow_{d}_{w1:.2f}_{w2:.2f}_{w3:.2f}"
+                for d in (1, 5, 10, 20, 30)
+                for (w1, w2, w3) in ((0.50, 0.30, 0.20), (0.33, 0.33, 0.34))
+            ]
+            agg_keys = (
+                ["chips_ssr_tw_overview_v2"]
+                + [f"investor_latest_df_v2_{d}" for d in (1, 5, 10, 15, 20, 30)]
+                + [f"industry_inv_summary_v2_{d}" for d in (1, 5, 10, 15, 20, 30)]
+            )
+            cache.delete_many(ind_keys + agg_keys)
+        finally:
+            cache.delete(lock_key)
+    except Exception as e:
+        logger.debug(f"invalidate_chip_caches skipped: {e}")
+
+
 def check_investor_freshness(engine, ticker: str, is_tw: bool) -> tuple[bool, str | None]:
-    """Check if investor/chip data is fresh. Prioritizes stock_investor_tw for TW stocks."""
+    """Check if investor/chip data is fresh. Prioritizes stock_investor_tw and falls back to stock_investor."""
     clean_sym = ticker.upper().replace('.TWO', '').replace('.TW', '').strip()
     try:
         with engine.connect() as conn:
             if is_tw:
-                # 優先查詢新表 stock_investor_tw 且限定該個股
-                result = conn.execute(
+                r_new = conn.execute(
                     text("SELECT MAX(date) FROM stock_investor_tw WHERE number = :num"),
                     {'num': clean_sym}
                 ).fetchone()
-                
-                # 若新表查無該個股，回退至全表或舊表
-                if not result or not result[0]:
-                    result = conn.execute(
-                        text("SELECT MAX(date) FROM stock_investor_tw")
-                    ).fetchone()
-                if not result or not result[0]:
-                    result = conn.execute(
-                        text("SELECT MAX(`日期`) FROM stock_investor WHERE number = :num"),
-                        {'num': clean_sym}
-                    ).fetchone()
+                r_old = conn.execute(
+                    text("SELECT MAX(date) FROM stock_investor WHERE number = :num AND date >= '1990-01-01'"),
+                    {'num': clean_sym}
+                ).fetchone()
+
+                cand_dates = []
+                for r in (r_new, r_old):
+                    if r and r[0]:
+                        d_obj = r[0] if isinstance(r[0], date) else pd.Timestamp(r[0]).date()
+                        cand_dates.append(d_obj)
+                # 若新表明顯落後舊表（例如尚未回填），視為需觸發回填同步
+                if r_new and r_new[0] and r_old and r_old[0]:
+                    d_n = r_new[0] if isinstance(r_new[0], date) else pd.Timestamp(r_new[0]).date()
+                    d_o = r_old[0] if isinstance(r_old[0], date) else pd.Timestamp(r_old[0]).date()
+                    if d_n < d_o:
+                        return False, str(d_n)
+                last_date = max(cand_dates) if cand_dates else None
             else:
                 result = conn.execute(
                     text("SELECT MAX(date) FROM stock_investor_us WHERE ticker = :num"),
                     {'num': ticker.upper()}
                 ).fetchone()
+                last_date = (result[0] if isinstance(result[0], date) else pd.Timestamp(result[0]).date()) if (result and result[0]) else None
 
-            if result and result[0]:
-                last_date = result[0] if isinstance(result[0], date) else pd.Timestamp(result[0]).date()
-                # Investor data is quarterly for US, daily for TW
-                threshold = timedelta(days=7) if is_tw else timedelta(days=90)
-                is_fresh = (date.today() - last_date) < threshold
-                return is_fresh, str(last_date)
+            if last_date:
+                now_tpe = _get_taipei_now()
+                today_tpe = now_tpe.date()
+                if is_tw:
+                    # 台灣盤後三大法人約於交易日 16:30~17:00 後公布
+                    ref_day = today_tpe if (today_tpe.weekday() < 5 and now_tpe.hour >= 17) else (today_tpe - timedelta(days=1))
+                    while ref_day.weekday() >= 5:
+                        ref_day -= timedelta(days=1)
+                    return last_date >= ref_day, str(last_date)
+                else:
+                    is_fresh = (today_tpe - last_date) < timedelta(days=90)
+                    return is_fresh, str(last_date)
     except Exception as e:
         logger.warning(f"Investor freshness check failed ({ticker}, tw={is_tw}): {e}")
     return False, None
@@ -192,30 +288,32 @@ def refresh_data_background(ticker: str, is_tw: bool):
             _set_status(ticker, 'running', 30, f'⚠️ OHLCV 更新失敗: {e}')
 
         # --- Step 2: Investor/Chip data (70%) ---
-        _set_status(ticker, 'running', 35, '正在更新法人買賣超資料...')
+        _set_status(ticker, 'running', 35, '正在更新法人買賣超與融資融券資料...')
         try:
             if is_tw:
-                is_otc = ".TWO" in ticker or (len(clean_ticker) == 4 and clean_ticker[0] in '34568')
+                is_otc = resolve_is_otc(sql.engine, ticker)
                 if is_otc:
                     from stock_Django.stock_investor_tpex import TPExInvestorManager
                     tpex_mgr = TPExInvestorManager()
                     tpex_mgr.update_tpex_investor(days_back=10)
-                    _set_status(ticker, 'running', 70, '✅ 台股上櫃三大法人資料更新完成')
+                    _set_status(ticker, 'running', 70, '台股上櫃三大法人與資券資料更新完成')
                 else:
-                    # Use stock_investor Selenium scraper for TWSE
                     from stock_Django.stock_investor import StockInvestorManager
+                    from stock_Django.sync_margin_cli import fetch_twse_margin, save_margin_data_to_db
                     inv_mgr = StockInvestorManager()
                     inv_mgr.update_investor_data()
-                    _set_status(ticker, 'running', 70, '✅ 台股上市三大法人資料更新完成')
+                    margin_rows = fetch_twse_margin()
+                    if margin_rows:
+                        save_margin_data_to_db(margin_rows)
+                    _set_status(ticker, 'running', 70, '台股上市三大法人與資券資料更新完成')
             else:
-                # Use stock_investor_us for US
                 from stock_Django.stock_investor_us import USStockInvestorManager
                 us_mgr = USStockInvestorManager()
                 us_mgr.update_investor_db([ticker])
-                _set_status(ticker, 'running', 70, '✅ 美股法人持股更新完成')
+                _set_status(ticker, 'running', 70, '美股法人持股更新完成')
         except Exception as e:
             logger.error(f"Investor refresh error for {ticker}: {e}")
-            _set_status(ticker, 'running', 70, f'⚠️ 法人資料更新失敗: {e}')
+            _set_status(ticker, 'running', 70, f'法人資料更新失敗: {e}')
 
         # --- Step 3: Financial Data (90%) ---
         _set_status(ticker, 'running', 75, '正在更新財報基本面資料 (DB-First)...')
@@ -236,7 +334,9 @@ def refresh_data_background(ticker: str, is_tw: bool):
             logger.error(f"Financial refresh error for {ticker}: {e}")
             _set_status(ticker, 'running', 90, f'⚠️ 財報更新失敗: {e}')
 
-        _set_status(ticker, 'done', 100, f'✅ {ticker} 所有資料更新完成')
+        invalidate_chip_caches(ticker)
+        _investor_cooldown[ticker] = time.time()
+        _set_status(ticker, 'done', 100, f'{ticker} 所有資料更新完成')
 
     except Exception as e:
         logger.error(f"Background refresh failed for {ticker}: {e}")
@@ -251,9 +351,11 @@ def trigger_refresh_if_stale(ticker: str, is_tw: bool, engine) -> bool:
     """
     ticker = ticker.upper()
 
-    # Don't re-trigger if already running
+    # Don't re-trigger if already running or within 10-minute per-ticker cooldown (prevents holiday loops)
     current = get_refresh_status(ticker)
     if current.get('status') == 'running':
+        return False
+    if ticker in _investor_cooldown and (time.time() - _investor_cooldown[ticker]) < 600:
         return False
 
     ohlcv_fresh, ohlcv_date = check_ohlcv_freshness(engine, ticker, is_tw)
@@ -263,8 +365,10 @@ def trigger_refresh_if_stale(ticker: str, is_tw: bool, engine) -> bool:
         reason = []
         if not ohlcv_fresh: reason.append(f"OHLCV stale (last: {ohlcv_date})")
         if not investor_fresh: reason.append(f"Investor stale (last: {inv_date})")
-        
+
         logger.info(f"[Freshness] {ticker} data needs refresh: {', '.join(reason)}. Triggering background refresh.")
+        _set_status(ticker, 'running', 1, f'排程更新 {ticker} 籌碼與行情資料...')
+        _investor_cooldown[ticker] = time.time()
         thread = threading.Thread(
             target=refresh_data_background,
             args=(ticker, is_tw),
@@ -446,50 +550,58 @@ def trigger_news_refresh(ticker: str, limit: int = 50, en_limit: int = 0) -> boo
 _investor_cooldown = {}
 
 def refresh_tw_investor_background():
-    """Background thread to refresh both TWSE and TPEx investor data."""
+    """Background thread to refresh TWSE & TPEx investor chips, margin balances, and latest TDCC snapshot."""
     from stock_Django.stock_investor import StockInvestorManager
     from stock_Django.stock_investor_tpex import TPExInvestorManager
-    
+    from stock_Django.sync_margin_cli import sync_recent_margin_days
+
     label = "TW_ALL"
-    _set_status(label, 'running', 10, '正在初始化台灣市場(上市+上櫃)法人更新任務...')
-    
+    _set_status(label, 'running', 10, '正在初始化台灣市場（上市＋上櫃＋融資融券）更新任務...')
+
     try:
-        # 1. TWSE (Listed)
-        _set_status(label, 'running', 20, '1/2: 正在更新台灣上市股票法人資料 (Selenium)...')
+        # 1. TWSE (Listed + Backfill)
+        _set_status(label, 'running', 20, '1/3: 正在更新台灣上市股票三大法人資料...')
         twse_mgr = StockInvestorManager()
         twse_mgr.update_investor_data()
-        
+
         # 2. TPEx (OTC)
-        _set_status(label, 'running', 60, '2/2: 正在更新台灣上櫃股票法人資料 (API)...')
+        _set_status(label, 'running', 55, '2/3: 正在更新台灣上櫃股票三大法人與資券資料...')
         tpex_mgr = TPExInvestorManager()
         tpex_mgr.update_tpex_investor()
-        
-        _set_status(label, 'done', 100, '✅ 台灣市場法人資料更新成功 (上市+上櫃)')
+
+        # 3. TWSE & TPEx Margin Balance REST Sync
+        _set_status(label, 'running', 80, '3/3: 正在同步全市場融資融券餘額資料...')
+        sync_recent_margin_days(days_back=5)
+
+        invalidate_chip_caches(None)
+        _set_status(label, 'done', 100, '台灣市場法人與融資融券資料更新成功')
     except Exception as e:
         logger.error(f"TW Investor refresh failed: {e}")
-        _set_status(label, 'error', 0, f'❌ 更新失敗: {e}')
+        _set_status(label, 'error', 0, f'更新失敗: {e}')
 
 
 def refresh_us_investor_background(tickers: list = None):
-    """Background thread to refresh US institutional data for given tickers."""
+    """Background thread to refresh US institutional data and latest 13F filings."""
     from stock_Django.stock_investor_us import USStockInvestorManager
-    
+
     if not tickers:
         tickers = ['AAPL', 'NVDA', 'TSLA', 'MSFT', 'AMZN', 'GOOGL', 'META', 'AMD', 'TSM', 'AVGO']
-        
+
     label = "US_ALL"
     _set_status(label, 'running', 10, f'正在準備更新 {len(tickers)} 檔美股法人持股...')
-    
+
     try:
         us_mgr = USStockInvestorManager()
         for i, ticker in enumerate(tickers):
             progress = 10 + int((i / len(tickers)) * 80)
             _set_status(label, 'running', progress, f'正在更新 {ticker} ({i+1}/{len(tickers)})...')
             us_mgr.update_investor_db([ticker])
-            
-        _set_status(label, 'done', 100, f'✅ 美股市場 {len(tickers)} 檔法人持股更新完成')
+            invalidate_chip_caches(ticker)
+
+        invalidate_chip_caches(None)
+        _set_status(label, 'done', 100, f'美股市場 {len(tickers)} 檔法人持股更新完成')
     except Exception as e:
-        _set_status(label, 'error', 0, f'❌ 更新失敗: {e}')
+        _set_status(label, 'error', 0, f'更新失敗: {e}')
 
 
 def sync_market_metrics_task(engine) -> dict:
@@ -553,9 +665,9 @@ def sync_market_metrics_task(engine) -> dict:
                 query = text("""
                     INSERT INTO stock_metrics (market, symbol, pe, pb, dividend_yield, updated_at)
                     VALUES (:market, :symbol, :pe, :pb, :dy, NOW())
-                    ON DUPLICATE KEY UPDATE 
-                        pe = VALUES(pe), 
-                        pb = VALUES(pb), 
+                    ON DUPLICATE KEY UPDATE
+                        pe = VALUES(pe),
+                        pb = VALUES(pb),
                         dividend_yield = VALUES(dividend_yield),
                         updated_at = NOW()
                 """)
@@ -598,9 +710,9 @@ def sync_market_metrics_task(engine) -> dict:
                 query = text("""
                     INSERT INTO stock_metrics (market, symbol, pe, pb, dividend_yield, updated_at)
                     VALUES (:market, :symbol, :pe, :pb, :dy, NOW())
-                    ON DUPLICATE KEY UPDATE 
-                        pe = VALUES(pe), 
-                        pb = VALUES(pb), 
+                    ON DUPLICATE KEY UPDATE
+                        pe = VALUES(pe),
+                        pb = VALUES(pb),
                         dividend_yield = VALUES(dividend_yield),
                         updated_at = NOW()
                 """)
@@ -650,9 +762,9 @@ def sync_market_metrics_task(engine) -> dict:
                 query = text("""
                     INSERT INTO stock_metrics (market, symbol, pe, pb, dividend_yield, updated_at)
                     VALUES (:market, :symbol, :pe, :pb, :dy, NOW())
-                    ON DUPLICATE KEY UPDATE 
-                        pe = VALUES(pe), 
-                        pb = VALUES(pb), 
+                    ON DUPLICATE KEY UPDATE
+                        pe = VALUES(pe),
+                        pb = VALUES(pb),
                         dividend_yield = VALUES(dividend_yield),
                         updated_at = NOW()
                 """)

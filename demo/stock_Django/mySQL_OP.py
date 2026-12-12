@@ -1,14 +1,18 @@
 import mysql.connector
 import pymysql
-from sqlalchemy import create_engine, text, types
+from datetime import date, datetime
+from decimal import Decimal
+import math
+from sqlalchemy import bindparam, create_engine, text, types
 import pandas as pd
 import logging
 
 logger = logging.getLogger(__name__)
 
 import os
+import time
 from dotenv import load_dotenv
-from typing import Dict, Any
+from typing import Dict, Any, Optional, List
 
 # Use consistent .env loading relative to this file
 env_path = os.path.join(os.path.dirname(__file__), '.env')
@@ -34,8 +38,8 @@ class OP_Fun:
             OP_Fun._engine = create_engine(
                 f"mysql+pymysql://{self._db_config['user']}:{self._db_config['password']}@"
                 f"{self._db_config['host']}:{self._db_config['port']}/{self._db_config['database']}?charset=utf8mb4",
-                pool_size=10, 
-                max_overflow=20, 
+                pool_size=10,
+                max_overflow=20,
                 pool_recycle=3600,
                 pool_pre_ping=True
             )
@@ -50,7 +54,7 @@ class OP_Fun:
         dtype_dict = {}
         if 'number' in data.columns:
             dtype_dict['number'] = types.VARCHAR(20)
-        
+
         date_col = 'Date' if 'Date' in data.columns else ('日期' if '日期' in data.columns else None)
         if date_col:
             dtype_dict[date_col] = types.DateTime() if 'Date' in data.columns else types.VARCHAR(20)
@@ -71,12 +75,12 @@ class OP_Fun:
                 cols_list = [f"`{c}`" for c in data.columns]
                 # 排除唯一索引鍵 (Date, number)
                 update_list = [f"{c}=VALUES({c})" for c in cols_list if c.replace("`", "") not in [date_col, 'number', '日期']]
-                
+
                 if update_list:
                     insert_sql = f"INSERT INTO `{table_name}` ({', '.join(cols_list)}) SELECT {', '.join(cols_list)} FROM `{temp_table}` ON DUPLICATE KEY UPDATE {', '.join(update_list)}"
                 else:
                     insert_sql = f"INSERT IGNORE INTO `{table_name}` SELECT * FROM `{temp_table}`"
-                
+
                 conn.execute(text(insert_sql))
                 conn.execute(text(f"DROP TABLE `{temp_table}`"))
             logger.info(f"成功更新 {table_name}")
@@ -102,7 +106,7 @@ class OP_Fun:
         """Fix garbled column names (Big5/UTF-8 mismatch) for stock_investor table."""
         if df.empty:
             return df
-        
+
         # Mapping based on standard TWSE major institutional traders table format
         # Expanded to cover more variations and shifts
         mapping = {
@@ -127,7 +131,7 @@ class OP_Fun:
             18: '自營商買賣超股數(避險)',
             19: '三大法人買賣超股數'
         }
-        
+
         # Apply mapping to existing columns safely
         new_cols = list(df.columns)
         for idx, name in mapping.items():
@@ -137,22 +141,213 @@ class OP_Fun:
         df.columns = new_cols
         return df
 
-    def get_latest_investor_data(self, days=30):
+    @staticmethod
+    def _df_to_cache_payload(df: pd.DataFrame) -> Dict[str, Any]:
+        """將 DataFrame 轉為嚴格符合 JSON 規範（無 NaN/Inf/Decimal/Timestamp）之純 Python 字典，供 Redis 安全快取。"""
+        def _clean_cell(val: Any) -> Any:
+            if val is None:
+                return None
+            if isinstance(val, Decimal):
+                f_val = float(val)
+                return None if (math.isnan(f_val) or math.isinf(f_val)) else f_val
+            if isinstance(val, (datetime, date, pd.Timestamp)):
+                return val.strftime("%Y-%m-%d")
+            if hasattr(val, "item") and callable(getattr(val, "item")):
+                val = val.item()
+            if isinstance(val, float):
+                return None if (math.isnan(val) or math.isinf(val)) else val
+            try:
+                if pd.isna(val):
+                    return None
+            except Exception:
+                pass
+            return val
+
+        cols = [str(c) for c in df.columns]
+        rows = [[_clean_cell(v) for v in rec] for rec in df.itertuples(index=False, name=None)]
+        return {"columns": cols, "rows": rows}
+
+    @staticmethod
+    def _cache_payload_to_df(payload: Any) -> Optional[pd.DataFrame]:
+        """自 Redis 快取字典還原 DataFrame。"""
+        if not isinstance(payload, dict) or "columns" not in payload or "rows" not in payload:
+            return None
+        return pd.DataFrame(payload["rows"], columns=payload["columns"])
+
+    def _query_table_by_date_chunks(
+        self,
+        table_name: str,
+        target_dates: list,
+        chunk_size: int = 50,
+        ticker: Optional[str] = None,
+    ) -> pd.DataFrame:
         """
-        合併 stock_investor_tw (OTC/上櫃) 與 stock_investor (TWSE/上市) 兩表資料。
-        兩表 Schema 不同，各自正規化欄位後合併，以 number+日期 去重。
+        以分批參數化 WHERE date IN :dates 查詢指定資料表，並支援選填單股 ticker 精準索引過濾。
+
+        Args:
+            table_name: 資料表白名單名稱 ('stock_investor_tw', 'stock_investor', 'stock_margin_balance')。
+            target_dates: 目標日期字串陣列 (YYYY-MM-DD)。
+            chunk_size: 單次 IN 子句最大日期數量，預設 50。
+            ticker: 選填單股代號（如 '2330'），提供時以複合主鍵 (date, number) 秒級點查詢。
+
+        Returns:
+            pd.DataFrame: 合併後之查詢結果。
         """
+        allowed_tables = {"stock_investor_tw", "stock_investor", "stock_margin_balance"}
+        if table_name not in allowed_tables or not target_dates:
+            return pd.DataFrame()
+
+        clean_dates = [str(d).strip().replace("/", "-") for d in target_dates if d]
+        if not clean_dates:
+            return pd.DataFrame()
+
+        clean_ticker = (
+            str(ticker).strip().upper().replace(".TWO", "").replace(".TW", "").strip()
+            if ticker
+            else ""
+        )
+
+        chunk_size = max(1, int(chunk_size))
+        chunks = []
+        t0 = time.time()
+        for i in range(0, len(clean_dates), chunk_size):
+            batch_dates = list(clean_dates[i:i + chunk_size])
+            if clean_ticker:
+                stmt = text(
+                    f"SELECT * FROM `{table_name}` WHERE date IN :dates AND number = :num"
+                ).bindparams(bindparam("dates", expanding=True))
+                query_params: Dict[str, Any] = {"dates": batch_dates, "num": clean_ticker}
+            else:
+                stmt = text(
+                    f"SELECT * FROM `{table_name}` WHERE date IN :dates"
+                ).bindparams(bindparam("dates", expanding=True))
+                query_params = {"dates": batch_dates}
+
+            df_part = pd.read_sql(stmt, con=self.engine, params=query_params)
+            if not df_part.empty:
+                chunks.append(df_part)
+        elapsed = time.time() - t0
+        if elapsed > 0.5:
+            logger.info(
+                f"[SQL耗時] {table_name} 分批查詢 ({len(clean_dates)} 日, batch={chunk_size}, ticker={clean_ticker or 'ALL'}) 耗時 {elapsed:.2f} s"
+            )
+        return pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame()
+
+    def get_latest_investor_data(
+        self,
+        days: int = 30,
+        target_dates: Optional[list] = None,
+        chunk_size: int = 50,
+        ticker: Optional[str] = None,
+        min_daily_coverage: int = 1200,
+    ) -> pd.DataFrame:
+        """
+        合併 stock_investor_tw (上市+上櫃標準新表) 與 stock_investor (歷史備援舊表) 近 days 個交易日資料。
+
+        SQL 查詢邏輯：
+        1. 若傳入單股 ticker，先清洗 .TW / .TWO 後綴並以複合索引 (date, number) 精準查詢該股歷史，避免全市場掃描。
+        2. 若為全市場查詢且 days <= 30、未指定 target_dates，優先讀取 300 秒 JSON 安全 Redis 快取。
+        3. 按日檢查 stock_investor_tw 涵蓋筆數：全市場查詢當日筆數 >= min_daily_coverage (預設 1200) 時，
+           代表該日已完整涵蓋上市與上櫃資料，自動略過舊表 stock_investor 該日之重複掃描；未達標之歷史日期仍自動補查舊表。
+
+        Returns:
+            pd.DataFrame: 正規化後之三大法人籌碼 DataFrame。
+        """
+        days = max(1, int(days))
+        clean_ticker = (
+            str(ticker).strip().upper().replace(".TWO", "").replace(".TW", "").strip()
+            if ticker
+            else ""
+        )
+        use_market_cache = (not clean_ticker) and (target_dates is None) and (days <= 30)
+        cache_key = f"investor_latest_df_v2_{days}"
+
+        if use_market_cache:
+            try:
+                from django.core.cache import cache
+                cached_payload = cache.get(cache_key)
+                cached_df = self._cache_payload_to_df(cached_payload)
+                if cached_df is not None and not cached_df.empty:
+                    return cached_df.copy()
+            except Exception:
+                pass
+
         frames = []
 
-        # 1. 讀取新表 stock_investor_tw (含 OTC 上櫃最新資料)
+        if target_dates is not None:
+            resolved_dates = sorted(
+                {str(d).strip().replace("/", "-") for d in target_dates if d},
+                reverse=True,
+            )
+        else:
+            date_set = set()
+            if clean_ticker:
+                for tbl in ("stock_investor_tw", "stock_investor"):
+                    try:
+                        df_d = pd.read_sql(
+                            text(
+                                f"SELECT DISTINCT date FROM `{tbl}` "
+                                "WHERE number = :num AND date >= '1990-01-01' "
+                                "ORDER BY date DESC LIMIT :lim"
+                            ),
+                            con=self.engine,
+                            params={"num": clean_ticker, "lim": days},
+                        )
+                        for d_val in df_d["date"].tolist():
+                            if d_val is not None:
+                                d_str = d_val.strftime("%Y-%m-%d") if hasattr(d_val, "strftime") else str(d_val).replace("/", "-")
+                                date_set.add(d_str)
+                    except Exception as e_d:
+                        logger.warning(f"查詢 {tbl} ({clean_ticker}) 最新交易日清單失敗: {e_d}")
+            else:
+                try:
+                    df_bench = pd.read_sql(
+                        text(
+                            "SELECT DISTINCT date FROM `stock_investor_tw` "
+                            "WHERE number IN ('2330', '6488') AND date >= '1990-01-01' "
+                            "ORDER BY date DESC LIMIT :lim"
+                        ),
+                        con=self.engine,
+                        params={"lim": days * 2},
+                    )
+                    for d_val in df_bench["date"].tolist():
+                        if d_val is not None:
+                            d_str = d_val.strftime("%Y-%m-%d") if hasattr(d_val, "strftime") else str(d_val).replace("/", "-")
+                            date_set.add(d_str)
+                except Exception:
+                    pass
+
+                if len(date_set) < days:
+                    for tbl in ("stock_investor_tw", "stock_investor"):
+                        try:
+                            df_d = pd.read_sql(
+                                text(f"SELECT DISTINCT date FROM `{tbl}` WHERE date >= '1990-01-01' ORDER BY date DESC LIMIT :lim"),
+                                con=self.engine,
+                                params={"lim": days},
+                            )
+                            for d_val in df_d["date"].tolist():
+                                if d_val is not None:
+                                    d_str = d_val.strftime("%Y-%m-%d") if hasattr(d_val, "strftime") else str(d_val).replace("/", "-")
+                                    date_set.add(d_str)
+                        except Exception as e_d:
+                            logger.warning(f"查詢 {tbl} 最新交易日清單失敗: {e_d}")
+            resolved_dates = sorted(date_set, reverse=True)[:days]
+
+        if not resolved_dates:
+            return pd.DataFrame()
+
+        covered_dates: set = set()
+
+        # 1. 分批讀取新表 stock_investor_tw
         try:
-            df_tw = pd.read_sql(text("SELECT * FROM stock_investor_tw ORDER BY date DESC LIMIT 100000"), con=self.engine)
+            df_tw = self._query_table_by_date_chunks(
+                "stock_investor_tw",
+                resolved_dates,
+                chunk_size=chunk_size,
+                ticker=clean_ticker or None,
+            )
             if not df_tw.empty:
-                # 篩選最新 N 個交易日
-                unique_dates_tw = sorted(df_tw['date'].astype(str).unique(), reverse=True)[:int(days)]
-                df_tw = df_tw[df_tw['date'].astype(str).isin(unique_dates_tw)].copy()
-                
-                # 欄位映射至中文 (相容下游 stock_chart.py)
+                df_tw = df_tw.copy()
                 df_tw.rename(columns={
                     'date': '日期',
                     'name': '證券名稱',
@@ -161,40 +356,60 @@ class OP_Fun:
                     'dealer_net': '自營商買賣超股數(自行買賣)',
                     'total_net': '三大法人買賣超股數'
                 }, inplace=True)
-                
-                # 補充可能缺失的自營商避險或外資自營商預設欄位以避免 KeyError
+
                 if '自營商買賣超股數(避險)' not in df_tw.columns:
                     df_tw['自營商買賣超股數(避險)'] = 0.0
                 if '自營商買賣超股數' not in df_tw.columns:
                     df_tw['自營商買賣超股數'] = df_tw.get('自營商買賣超股數(自行買賣)', 0.0)
-                
+
+                norm_tw_dates = df_tw['日期'].astype(str).str.replace('/', '-', regex=False)
+                if clean_ticker:
+                    covered_dates = set(norm_tw_dates.unique().tolist())
+                else:
+                    counts_by_day = norm_tw_dates.value_counts()
+                    covered_dates = {
+                        str(dt_key)
+                        for dt_key, row_cnt in counts_by_day.items()
+                        if int(row_cnt) >= int(min_daily_coverage)
+                    }
+
                 frames.append(df_tw)
         except Exception as e_new:
             logger.warning(f"Query stock_investor_tw in get_latest_investor_data failed: {e_new}")
 
-        # 2. 讀取舊表 stock_investor (含 TWSE 上市最新資料)
-        try:
-            query = "SELECT * FROM stock_investor ORDER BY 1 DESC LIMIT 100000"
-            df_old = pd.read_sql(text(query), con=self.engine)
-            df_old = self._fix_investor_columns(df_old)
-            
-            if not df_old.empty:
-                # Filter to last 'days' unique dates
-                unique_dates_old = sorted(df_old['日期'].unique(), reverse=True)[:int(days)]
-                df_old = df_old[df_old['日期'].isin(unique_dates_old)]
-                frames.append(df_old)
-        except Exception as e:
-            logger.error(f"Failed to fetch latest investor data from fallback table: {e}")
+        # 2. 僅針對新表未達涵蓋門檻之缺失日期，分批補查舊表 stock_investor
+        fallback_dates = [d for d in resolved_dates if d not in covered_dates]
+        if fallback_dates:
+            try:
+                df_old = self._query_table_by_date_chunks(
+                    "stock_investor",
+                    fallback_dates,
+                    chunk_size=chunk_size,
+                    ticker=clean_ticker or None,
+                )
+                df_old = self._fix_investor_columns(df_old)
+                if not df_old.empty:
+                    frames.append(df_old)
+            except Exception as e:
+                logger.error(f"Failed to fetch latest investor data from fallback table: {e}")
 
         # 3. 合併並去重 (同一 number+日期 優先保留新表資料)
         if not frames:
             return pd.DataFrame()
-            
+
         merged = pd.concat(frames, ignore_index=True)
         date_col = '日期' if '日期' in merged.columns else 'date'
-        merged[date_col] = merged[date_col].astype(str)
+        merged[date_col] = merged[date_col].astype(str).str.replace('/', '-', regex=False)
+        merged['number'] = merged['number'].astype(str).str.strip()
         merged.drop_duplicates(subset=['number', date_col], keep='first', inplace=True)
-        
+
+        if use_market_cache and not merged.empty:
+            try:
+                from django.core.cache import cache
+                cache.set(cache_key, self._df_to_cache_payload(merged), 300)
+            except Exception:
+                pass
+
         return merged
 
     def get_dynamic_batch_size(self) -> int:
@@ -208,7 +423,7 @@ class OP_Fun:
                 return int(env_batch)
             except ValueError:
                 pass
-        
+
         try:
             import psutil
             virtual_mem = psutil.virtual_memory()
@@ -238,7 +453,7 @@ class OP_Fun:
             # 檢查並自動初始化表
             check_table = conn.execute(text(f"SHOW TABLES LIKE '{table_name}'")).fetchone()
             date_col = 'Date' if 'Date' in df.columns else ('日期' if '日期' in df.columns else None)
-            
+
             if not check_table:
                 logger.info(f"偵測到資料表 {table_name} 不存在，正在執行初始化...")
                 from sqlalchemy import types
@@ -248,7 +463,7 @@ class OP_Fun:
                 if date_col:
                     dtype_dict[date_col] = types.VARCHAR(20)
                 df.head(0).to_sql(name=table_name, con=self.engine, if_exists='replace', index=False, dtype=dtype_dict)
-                
+
                 if date_col and 'number' in df.columns:
                     index_name = f"idx_{table_name}_unique"
                     conn.execute(text(f"ALTER TABLE `{table_name}` ADD UNIQUE INDEX `{index_name}` (`{date_col}`, `number`)"))
@@ -257,14 +472,14 @@ class OP_Fun:
             cols = ", ".join([f"`{c}`" for c in df.columns])
             placeholders = ", ".join(["%s"] * len(df.columns))
             update_cols = ", ".join([f"`{c}`=VALUES(`{c}`)" for c in df.columns if c not in [date_col, 'number', '日期']])
-            
+
             if update_cols:
                 sql = f"INSERT INTO `{table_name}` ({cols}) VALUES ({placeholders}) ON DUPLICATE KEY UPDATE {update_cols}"
             else:
                 sql = f"INSERT IGNORE INTO `{table_name}` ({cols}) VALUES ({placeholders})"
 
             data_list = [tuple(x) for x in df.values]
-            
+
             # 分塊執行寫入
             total_rows = len(data_list)
             for i in range(0, total_rows, batch_size):
@@ -274,7 +489,7 @@ class OP_Fun:
                 except Exception as e:
                     logger.error(f"批次寫入失敗於區間 {i} 至 {i + len(chunk)}: {e}")
                     raise e
-                    
+
             logger.info(f"自適應批次寫入完成：{table_name} (共 {total_rows} 筆，分為 {math.ceil(total_rows / batch_size)} 個批次)")
 
     def upload_investor_bulk(self, df, table_name='stock_investor'):
@@ -435,24 +650,24 @@ class OP_Fun:
         """
         if df.empty:
             return
-        
+
         table_name = f'financial_raw_{market}'
         cols = ["symbol", "year", "quarter", "statement_type", "item_name", "amount"]
-        
+
         # 資料清洗：過濾掉非有限數值 (NaN, Inf) 以防 MySQL 報錯
         import numpy as np
         df = df[np.isfinite(df['amount'])].copy()
-        
+
         if df.empty:
             return
-        
+
         sql = f"""
             INSERT INTO {table_name} (symbol, year, quarter, statement_type, item_name, amount)
             VALUES (%s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE amount = VALUES(amount)
         """
         data_list = [tuple(x) for x in df[cols].values]
-        
+
         with self.engine.begin() as conn:
             try:
                 conn.exec_driver_sql(sql, data_list)
@@ -465,7 +680,7 @@ class OP_Fun:
         """更新股票基本資訊"""
         if df.empty:
             return
-            
+
         table_name = f'stocks_{market}'
         if market == 'tw':
             cols = ["symbol", "name", "market"]
@@ -475,14 +690,14 @@ class OP_Fun:
             cols = ["symbol", "name", "market", "cik"]
             update_clause = "name = VALUES(name), market = VALUES(market), cik = VALUES(cik)"
             placeholders = "%s, %s, %s, %s"
-            
+
         sql = f"""
             INSERT INTO {table_name} ({', '.join(cols)})
             VALUES ({placeholders})
             ON DUPLICATE KEY UPDATE {update_clause}
         """
         data_list = [tuple(x) for x in df[cols].values]
-        
+
         with self.engine.begin() as conn:
             try:
                 conn.exec_driver_sql(sql, data_list)
@@ -495,14 +710,14 @@ class OP_Fun:
         """儲存語義向量到快取表 (Stock Sentiment Embeddings)"""
         if not daily_embeddings:
             return
-            
+
         import numpy as np
         sql = """
             INSERT INTO stock_sentiment_embeddings (symbol, date, embedding_vector)
             VALUES (%s, %s, %s)
             ON DUPLICATE KEY UPDATE embedding_vector = VALUES(embedding_vector)
         """
-        
+
         data_list = []
         for d, emb in daily_embeddings.items():
             if isinstance(emb, np.ndarray):
@@ -526,7 +741,7 @@ class OP_Fun:
         import numpy as np
         # Explicitly conversion to string for SQL safety
         sql = "SELECT date, embedding_vector FROM stock_sentiment_embeddings WHERE symbol = :sym AND date >= :start AND date <= :end"
-        
+
         results = {}
         try:
             with self.engine.connect() as conn:
@@ -545,93 +760,97 @@ class OP_Fun:
         """
         獲取台灣股市個股近 days 天的籌碼與價格統計資訊，用於產業資金流向分析與多頭個股評分。
         """
+        days_int = max(1, int(days))
+        summary_cache_key = f"industry_inv_summary_v2_{days_int}"
+        if days_int <= 30:
+            try:
+                from django.core.cache import cache
+                cached_sum = self._cache_payload_to_df(cache.get(summary_cache_key))
+                if cached_sum is not None and not cached_sum.empty:
+                    return cached_sum.copy()
+            except Exception:
+                pass
+
         try:
-            # 1. 取得最近的交易日期
-            recent_dates_query = """
-                SELECT DISTINCT date
-                FROM stock_investor
-                ORDER BY date DESC
-                LIMIT :days
-            """
-            recent_dates_df = pd.read_sql(text(recent_dates_query), con=self.engine, params={'days': int(days)})
-            if recent_dates_df.empty:
-                return pd.DataFrame()
-            
-            recent_dates = recent_dates_df['date'].tolist()
-            recent_dates_str = [d.strftime('%Y-%m-%d') if hasattr(d, 'strftime') else str(d) for d in recent_dates]
-            
-            # 2. 讀取三大法人買賣超資料 (已限制日期範圍)
-            df_investor = pd.read_sql(
-                text("SELECT * FROM stock_investor WHERE date IN :dates"),
-                con=self.engine,
-                params={'dates': tuple(recent_dates_str)}
-            )
+            # 1. 取得最近的交易日期（過濾異常舊年份並合併新舊表）
+            df_investor = self.get_latest_investor_data(days=days_int)
             if df_investor.empty:
                 return pd.DataFrame()
-                
-            df_investor = self._fix_investor_columns(df_investor)
-            df_investor['date_str'] = df_investor['日期'].astype(str)
-            
+
+            df_investor['date_str'] = df_investor['日期'].astype(str).str.replace('/', '-', regex=False)
+            recent_dates_str = sorted(df_investor['date_str'].unique().tolist(), reverse=True)[:days_int]
+            if not recent_dates_str:
+                return pd.DataFrame()
+
             # 3. 讀取產業別對照資料
             df_table_tw = pd.read_sql(
                 text("SELECT 有價證卷代號 AS symbol, 產業別 AS industry FROM stock_table_tw"),
                 con=self.engine
             )
-            
+
             # 4. 讀取歷史股價資料 (已限制日期範圍)
             df_cost = pd.read_sql(
-                text("SELECT number, Date, Close, Volume FROM stock_cost WHERE Date IN :dates"),
+                text("SELECT number, Date, Close, Volume FROM stock_cost WHERE Date IN :dates").bindparams(
+                    bindparam("dates", expanding=True)
+                ),
                 con=self.engine,
-                params={'dates': tuple(recent_dates_str)}
+                params={'dates': list(recent_dates_str)}
             )
             if df_cost.empty:
                 return pd.DataFrame()
             df_cost['date_str'] = df_cost['Date'].astype(str).str.split(' ').str[0]
             df_cost['symbol_clean'] = df_cost['number'].str.replace('.TWO', '', case=False, regex=False).str.replace('.TW', '', case=False, regex=False)
             df_cost = df_cost.drop(columns=['number'])
-            
+
             # 5. 讀取融資融券資料 (包含餘額與每日買賣欄位)
             df_margin = pd.read_sql(
-                text("SELECT date, number, margin_purchase, margin_sales, margin_balance, short_sale, short_covering, short_balance FROM stock_margin_balance WHERE date IN :dates"),
+                text(
+                    "SELECT date, number, margin_purchase, margin_sales, margin_balance, "
+                    "short_sale, short_covering, short_balance "
+                    "FROM stock_margin_balance WHERE date IN :dates"
+                ).bindparams(bindparam("dates", expanding=True)),
                 con=self.engine,
-                params={'dates': tuple(recent_dates_str)}
+                params={'dates': list(recent_dates_str)}
             )
             df_margin['date_str'] = df_margin['date'].astype(str)
-            
-            # 建立每檔個股最新一筆有效融資融券資料庫快照 (作為跨日期或單日降級映射)
+
+            # 建立每檔個股近 30 日內最新一筆有效融資融券資料庫快照 (利用複合主鍵日期前綴避免全表掃描)
             df_margin_latest_all = pd.read_sql(
                 text("""
-                    SELECT m.number, m.margin_purchase, m.margin_sales, m.margin_balance, 
+                    SELECT m.number, m.margin_purchase, m.margin_sales, m.margin_balance,
                            m.short_sale, m.short_covering, m.short_balance
                     FROM stock_margin_balance m
                     INNER JOIN (
-                        SELECT number, MAX(date) as max_date FROM stock_margin_balance GROUP BY number
+                        SELECT number, MAX(date) as max_date
+                        FROM stock_margin_balance
+                        WHERE date >= DATE_SUB((SELECT MAX(date) FROM stock_margin_balance), INTERVAL 30 DAY)
+                        GROUP BY number
                     ) latest ON m.number = latest.number AND m.date = latest.max_date
                 """),
                 con=self.engine
             )
             latest_margin_map = df_margin_latest_all.set_index('number')
-            
+
             # 6. 在 Pandas 中進行合併 (避免資料庫無索引導致 full table JOIN 效能瓶頸)
             df_merged = pd.merge(df_investor, df_table_tw, left_on='number', right_on='symbol', how='inner')
             df_merged = pd.merge(df_merged, df_cost, left_on=['number', 'date_str'], right_on=['symbol_clean', 'date_str'], how='inner')
             df_merged = pd.merge(df_merged, df_margin.drop(columns=['date']), left_on=['number', 'date_str'], right_on=['number', 'date_str'], how='left')
-            
+
             if df_merged.empty:
                 return pd.DataFrame()
-                
+
             # 7. 資料轉型與清洗
             from stock_Django.stock_utils import StockUtils
             industry_col = df_merged['industry'].copy()
             date_str_col = df_merged['date_str'].copy()
-            
+
             df_merged = StockUtils.transfer_numeric(df_merged)
             df_merged['industry'] = industry_col
             df_merged['date_str'] = date_str_col
-            
+
             # 8. 排序並計算時間序列指標
             df_sorted = df_merged.sort_values(by=['number', 'date_str'], ascending=True)
-            
+
             # 計算連續買超與連續賣超天數 (三大法人買賣超股數 > 0 或 < 0)
             def calc_consecutive_buys(series):
                 count = 0
@@ -650,10 +869,10 @@ class OP_Fun:
                     else:
                         break
                 return count
-                
+
             consec_buys = df_sorted.groupby('number')['三大法人買賣超股數'].apply(calc_consecutive_buys)
             consec_sells = df_sorted.groupby('number')['三大法人買賣超股數'].apply(calc_consecutive_sells)
-            
+
             # 計算資券變動 (有效多日首尾差額 + 當日融資淨買賣降級演算法)
             def get_margin_metrics(num, group):
                 valid_m = group[group['margin_balance'] > 0]
@@ -686,19 +905,19 @@ class OP_Fun:
                 mc, sc = get_margin_metrics(num, g)
                 margin_changes[num] = mc
                 short_changes[num] = sc
-            
+
             # 計算期間法人買賣超總金額 (三大法人買賣超股數 * Close / 1000)
             df_sorted['net_flow'] = df_sorted['三大法人買賣超股數'] * df_sorted['Close'] / 1000
             df_sorted['volume_value'] = df_sorted['Volume'] * df_sorted['Close']
-            
+
             net_flow_sum = df_sorted.groupby('number')['net_flow'].sum()
             volume_value_sum = df_sorted.groupby('number')['volume_value'].sum()
             total_net_buy = df_sorted.groupby('number')['三大法人買賣超股數'].sum()
             total_volume = df_sorted.groupby('number')['Volume'].sum()
-            
+
             # 取最後一天的股價與基本資料
             latest_rows = df_sorted.groupby('number').last().copy().reset_index()
-            
+
             # 替換為累計與衍生欄位 (使用 .map 確保索引安全對齊，防範 NaN)
             latest_rows['consec_buys'] = latest_rows['number'].map(consec_buys).fillna(0).astype(int)
             latest_rows['consec_sells'] = latest_rows['number'].map(consec_sells).fillna(0).astype(int)
@@ -708,9 +927,16 @@ class OP_Fun:
             latest_rows['accum_volume_value'] = latest_rows['number'].map(volume_value_sum).fillna(0.0)
             latest_rows['total_net_buy'] = latest_rows['number'].map(total_net_buy).fillna(0.0)
             latest_rows['total_volume'] = latest_rows['number'].map(total_volume).fillna(0.0)
-            
+
+            if days_int <= 30 and not latest_rows.empty:
+                try:
+                    from django.core.cache import cache
+                    cache.set(summary_cache_key, self._df_to_cache_payload(latest_rows), 300)
+                except Exception:
+                    pass
+
             return latest_rows
-            
+
         except Exception as e:
             logger.error(f"get_industry_investor_summary 執行失敗: {e}")
             return pd.DataFrame()
@@ -804,7 +1030,7 @@ class OP_Fun:
         try:
             with self.engine.connect() as conn:
                 df = pd.read_sql(text(sql), con=conn, params=params)
-            
+
             if not df.empty:
                 # 強制轉換 split_date 與 updated_at 為 ISO 格式字串，確保 JSON 序列化安全性
                 df['split_date'] = pd.to_datetime(df['split_date']).dt.strftime('%Y-%m-%d')
@@ -843,7 +1069,7 @@ class OP_Fun:
             r_val = row.get('split_ratio')
             if pd.isna(d_val) or pd.isna(r_val):
                 continue
-            
+
             # 格式化日期字串為 YYYY-MM-DD
             d_str = pd.to_datetime(d_val).strftime('%Y-%m-%d')
             records.append({
@@ -866,4 +1092,4 @@ class OP_Fun:
         """獲取指定 ticker 股票分割記錄的最後更新時間 (相容既有介面，回退調用 get_sync_last_checked)"""
         return self.get_sync_last_checked(ticker, 'splits')
 
-
+

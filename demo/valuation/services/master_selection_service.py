@@ -1,10 +1,11 @@
 import logging
 import os
 import datetime
+import threading
 import pandas as pd
 import numpy as np
 from decimal import Decimal
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from stock_Django.mySQL_OP import OP_Fun
 
 logger = logging.getLogger(__name__)
@@ -30,30 +31,14 @@ class MasterSelectionService:
 
     def _load_and_calculate_base_metrics(self, market: str):
         """
-        加載並計算所有股票的基礎財務指標 (TTM 與最新單季數值)
+        加載並計算所有股票的基礎財務指標 (TTM 與最新單季數值)。
+        以參數化 item_name IN :allowed_items 過濾目標會計科目，並透過單次 Pivot 矩陣向量化消除逐股 DataFrame 切片瓶頸。
         """
         market = market.lower()
-        table_name = f"financial_raw_{market}"
-        
-        # 撈取最近五年的所有財報項目
-        query = f"""
-            SELECT symbol, year, quarter, statement_type, item_name, amount 
-            FROM {table_name}
-            WHERE year >= (YEAR(CURDATE()) - 5)
-        """
-        with self.op.engine.connect() as conn:
-            df = pd.read_sql(text(query), conn)
-
-        if df.empty:
+        if market not in ('tw', 'us'):
             return pd.DataFrame()
+        table_name = f"financial_raw_{market}"
 
-        # 統一單位：台股資料在資料庫中是千元，轉換為元
-        if market == 'tw':
-            df['amount'] = df['amount'] * 1000
-
-        # 將 year, quarter 轉化成排序用的數值 (e.g. 20253)
-        df['period_val'] = df['year'] * 10 + df['quarter']
-        
         mapping = {
             'tw': {
                 'revenue': ["Total Revenue", "Operating Revenue", "營業收入合計", "營業收入", "營業收入淨額"],
@@ -73,93 +58,80 @@ class MasterSelectionService:
             }
         }.get(market, {})
 
-        def map_item(name):
-            for category, keys in mapping.items():
-                if name in keys:
-                    return category
-            return None
+        item_to_cat = {}
+        item_priority = {}
+        for cat, keys in mapping.items():
+            for prio, k in enumerate(keys):
+                item_to_cat[k] = cat
+                item_priority[k] = prio
+        allowed_items = list(item_to_cat.keys())
+        if not allowed_items:
+            return pd.DataFrame()
 
-        df['category'] = df['item_name'].apply(map_item)
-        df_filtered = df.dropna(subset=['category']).copy()
+        stmt = text(f"""
+            SELECT symbol, year, quarter, item_name, amount
+            FROM {table_name}
+            WHERE year >= (YEAR(CURDATE()) - 4)
+              AND item_name IN :allowed_items
+        """).bindparams(bindparam("allowed_items", expanding=True))
 
-        # 找出每隻股票的最大 period_val，代表最新財報季度
-        latest_periods = df_filtered.groupby('symbol')['period_val'].max().to_dict()
-        
+        with self.op.engine.connect() as conn:
+            df = pd.read_sql(stmt, conn, params={"allowed_items": allowed_items})
+
+        if df.empty:
+            return pd.DataFrame()
+
+        df = df.copy()
+        df['amount'] = pd.to_numeric(df['amount'], errors='coerce').fillna(0.0)
+        if market == 'tw':
+            df['amount'] = df['amount'] * 1000.0
+
+        df['period_val'] = pd.to_numeric(df['year'], errors='coerce').fillna(0).astype(int) * 10 + pd.to_numeric(df['quarter'], errors='coerce').fillna(0).astype(int)
+        df['category'] = df['item_name'].map(item_to_cat)
+        df['prio'] = df['item_name'].map(item_priority).fillna(99).astype(int)
+        df_filtered = df.dropna(subset=['category']).sort_values(['symbol', 'period_val', 'category', 'prio'])
+        df_dedup = df_filtered.drop_duplicates(subset=['symbol', 'period_val', 'category'], keep='first')
+
+        piv = df_dedup.pivot(index=['symbol', 'period_val'], columns='category', values='amount').fillna(0.0)
+        for req_col in ('revenue', 'gross_profit', 'net_income', 'equity', 'assets', 'liabilities'):
+            if req_col not in piv.columns:
+                piv[req_col] = 0.0
+        piv = piv[['revenue', 'gross_profit', 'net_income', 'equity', 'assets', 'liabilities']].sort_index()
+
         calculated_list = []
-        grouped = df_filtered.groupby('symbol')
-        
-        for symbol, group in grouped:
-            latest_p = latest_periods.get(symbol)
-            if not latest_p:
+        for symbol, sub in piv.groupby(level=0, sort=False):
+            periods = sub.index.get_level_values(1).to_numpy()
+            n_p = len(periods)
+            if n_p < 4:
                 continue
-                
-            unique_periods = sorted(group['period_val'].unique())
-            if len(unique_periods) < 4:
-                continue
-                
-            try:
-                latest_idx = unique_periods.index(latest_p)
-            except ValueError:
-                continue
-                
-            # TTM 區間 (最新 4 季)
-            ttm_periods = unique_periods[max(0, latest_idx - 3): latest_idx + 1]
-            if len(ttm_periods) < 4:
-                continue
-                
-            # 去年同期 TTM 區間 (往回推第 5 到第 8 季)
-            pre_start_idx = max(0, latest_idx - 7)
-            pre_end_idx = max(0, latest_idx - 3)
-            pre_ttm_periods = unique_periods[pre_start_idx: pre_end_idx] if pre_end_idx > pre_start_idx else []
-            
-            # 定位去年同期的單季 (用於 CANSLIM 的 C)
-            pre_quarter_p = None
-            if latest_idx >= 4:
-                pre_quarter_p = unique_periods[latest_idx - 4]
 
-            group_ttm = group[group['period_val'].isin(ttm_periods)]
-            group_pre_ttm = group[group['period_val'].isin(pre_ttm_periods)] if pre_ttm_periods else pd.DataFrame()
-            group_latest = group[group['period_val'] == latest_p]
-            group_pre_quarter = group[group['period_val'] == pre_quarter_p] if pre_quarter_p else pd.DataFrame()
+            vals = sub.to_numpy(dtype=float)
+            # 欄位順序: 0=revenue, 1=gross_profit, 2=net_income, 3=equity, 4=assets, 5=liabilities
+            latest_idx = n_p - 1
+            ttm_slice = vals[latest_idx - 3: latest_idx + 1]
+            revenue_ttm = float(ttm_slice[:, 0].sum())
+            gross_profit_ttm = float(ttm_slice[:, 1].sum())
+            net_income_ttm = float(ttm_slice[:, 2].sum())
 
-            def get_ttm_sum(sub_group, category):
-                cat_df = sub_group[sub_group['category'] == category]
-                if cat_df.empty:
-                    return 0.0
-                return cat_df.groupby('period_val')['amount'].first().sum()
-
-            def get_latest_val(sub_group, category):
-                cat_df = sub_group[sub_group['category'] == category]
-                if cat_df.empty:
-                    return 0.0
-                return cat_df['amount'].iloc[0]
-
-            revenue_ttm = get_ttm_sum(group_ttm, 'revenue')
-            gross_profit_ttm = get_ttm_sum(group_ttm, 'gross_profit')
-            net_income_ttm = get_ttm_sum(group_ttm, 'net_income')
-
-            # 前期 TTM 淨利計算（防禦切片不足 4 季之等比年化）
-            num_pre_quarters = len(pre_ttm_periods)
-            if num_pre_quarters == 4:
-                net_income_pre_ttm = get_ttm_sum(group_pre_ttm, 'net_income')
-            elif 2 <= num_pre_quarters < 4:
-                # 介於 2~3 季時，做等比年化縮放 (Annualization Scale)
-                raw_pre_sum = get_ttm_sum(group_pre_ttm, 'net_income')
-                net_income_pre_ttm = raw_pre_sum * (4.0 / num_pre_quarters)
-            else:
-                # 少於 2 季視為無有效前期 TTM 基準
-                net_income_pre_ttm = 0.0
-
-            # 單季淨利與去年同期單季淨利
-            net_income_latest = get_latest_val(group_latest, 'net_income')
-            net_income_pre_quarter = get_latest_val(group_pre_quarter, 'net_income') if not group_pre_quarter.empty else 0.0
-
-            equity_latest = get_latest_val(group_latest, 'equity')
-            assets_latest = get_latest_val(group_latest, 'assets')
-            liabilities_latest = get_latest_val(group_latest, 'liabilities')
-
+            equity_latest = float(vals[latest_idx, 3])
+            assets_latest = float(vals[latest_idx, 4])
+            liabilities_latest = float(vals[latest_idx, 5])
             if revenue_ttm <= 0 or equity_latest <= 0 or assets_latest <= 0:
                 continue
+
+            pre_start_idx = max(0, latest_idx - 7)
+            pre_end_idx = max(0, latest_idx - 3)
+            num_pre_quarters = pre_end_idx - pre_start_idx
+            if num_pre_quarters == 4:
+                net_income_pre_ttm = float(vals[pre_start_idx: pre_end_idx, 2].sum())
+            elif 2 <= num_pre_quarters < 4:
+                raw_pre_sum = float(vals[pre_start_idx: pre_end_idx, 2].sum())
+                net_income_pre_ttm = raw_pre_sum * (4.0 / num_pre_quarters)
+            else:
+                net_income_pre_ttm = 0.0
+
+            net_income_latest = float(vals[latest_idx, 2])
+            net_income_pre_quarter = float(vals[latest_idx - 4, 2]) if latest_idx >= 4 else 0.0
 
             calculated_list.append({
                 'symbol': symbol,
@@ -173,7 +145,7 @@ class MasterSelectionService:
                 'assets_latest': assets_latest,
                 'liabilities_latest': liabilities_latest
             })
-            
+
         return pd.DataFrame(calculated_list)
 
     def run_buffett_selection(self, market: str):
@@ -261,11 +233,9 @@ class MasterSelectionService:
             return []
 
         res_df = pd.DataFrame(results)
-        res_df = self._merge_names_and_prices(res_df, market)
-        
         res_df = res_df.drop_duplicates(subset=['symbol'])
         res_df = res_df.sort_values(by='score', ascending=False)
-        top_30 = res_df.head(30)
+        top_30 = self._merge_names_and_prices(res_df.head(30).copy(), market)
 
         self._save_to_db(top_30, market, 'buffett')
         return self._format_output(top_30)
@@ -357,11 +327,9 @@ class MasterSelectionService:
             return []
 
         res_df = pd.DataFrame(results)
-        res_df = self._merge_names_and_prices(res_df, market)
-        
         res_df = res_df.drop_duplicates(subset=['symbol'])
         res_df = res_df.sort_values(by='score', ascending=False)
-        top_30 = res_df.head(30)
+        top_30 = self._merge_names_and_prices(res_df.head(30).copy(), market)
 
         self._save_to_db(top_30, market, 'lynch')
         return self._format_output(top_30, extra_fields=['pe', 'peg'])
@@ -412,15 +380,11 @@ class MasterSelectionService:
         chips_dict = {}
         if market == 'tw':
             try:
-                # 避開 SQL 中的中文欄位名稱以防止 Windows CP950 連接編碼出錯
-                query = "SELECT * FROM stock_investor ORDER BY 1 DESC LIMIT 100000"
-                with self.op.engine.connect() as conn:
-                    df_raw = pd.read_sql(text(query), conn)
-                df_raw = self.op._fix_investor_columns(df_raw)
-                if not df_raw.empty:
-                    unique_dates = sorted(df_raw['日期'].unique(), reverse=True)[:15]
-                    df_filtered = df_raw[df_raw['日期'].isin(unique_dates)]
-                    df_sum = df_filtered.groupby('number')['三大法人買賣超股數'].sum().reset_index()
+                df_raw = self.op.get_latest_investor_data(days=15)
+                if not df_raw.empty and '三大法人買賣超股數' in df_raw.columns:
+                    df_raw = df_raw.copy()
+                    df_raw['三大法人買賣超股數'] = pd.to_numeric(df_raw['三大法人買賣超股數'], errors='coerce').fillna(0.0)
+                    df_sum = df_raw.groupby('number')['三大法人買賣超股數'].sum().reset_index()
                     chips_dict = dict(zip(df_sum['number'], df_sum['三大法人買賣超股數']))
             except Exception as e:
                 logger.warning(f"Failed to fetch TW chips for CANSLIM: {e}")
@@ -518,42 +482,66 @@ class MasterSelectionService:
             return []
 
         res_df = pd.DataFrame(results)
-        res_df = self._merge_names_and_prices(res_df, market)
-        
         res_df = res_df.drop_duplicates(subset=['symbol'])
         res_df = res_df.sort_values(by='score', ascending=False)
-        top_30 = res_df.head(30)
+        top_30 = self._merge_names_and_prices(res_df.head(30).copy(), market)
 
         self._save_to_db(top_30, market, 'oneil')
         return self._format_output(top_30)
 
     def _merge_names_and_prices(self, res_df, market: str):
-        """共用邏輯：合併股票名稱與最新收盤價"""
+        """共用邏輯：針對入選標的批次參數化合併股票名稱與最新收盤價（利用複合主鍵日期前綴避免全表掃描）"""
+        if res_df is None or res_df.empty:
+            return res_df
+
+        target_syms = [str(s).strip() for s in res_df['symbol'].dropna().unique().tolist() if str(s).strip()]
+        if not target_syms:
+            res_df['name'] = res_df['symbol']
+            res_df['close_price'] = 0.0
+            return res_df
+
         stocks_table = f"stocks_{market}"
-        price_table = f"stock_cost" if market == 'tw' else "stock_cost_us"
-        
-        price_query = f"""
+        price_table = "stock_cost" if market == 'tw' else "stock_cost_us"
+        if market == 'tw':
+            price_syms = list(
+                {s for s in target_syms}
+                | {f"{s}.TW" for s in target_syms}
+                | {f"{s}.TWO" for s in target_syms}
+            )
+        else:
+            price_syms = list(target_syms)
+
+        price_stmt = text(f"""
             SELECT p.number as symbol, p.Close as close_price
             FROM {price_table} p
             INNER JOIN (
                 SELECT number, MAX(Date) as max_date
                 FROM {price_table}
+                WHERE Date >= DATE_SUB((SELECT MAX(Date) FROM {price_table}), INTERVAL 45 DAY)
+                  AND number IN :price_syms
                 GROUP BY number
             ) latest ON p.number = latest.number AND p.Date = latest.max_date
-        """
-        name_query = f"SELECT symbol, name FROM {stocks_table}"
+        """).bindparams(bindparam("price_syms", expanding=True))
+
+        name_stmt = text(f"SELECT symbol, name FROM {stocks_table} WHERE symbol IN :name_syms").bindparams(
+            bindparam("name_syms", expanding=True)
+        )
 
         with self.op.engine.connect() as conn:
-            df_names = pd.read_sql(text(name_query), conn)
-            df_prices = pd.read_sql(text(price_query), conn)
+            df_names = pd.read_sql(name_stmt, conn, params={"name_syms": list(target_syms)})
+            df_prices = pd.read_sql(price_stmt, conn, params={"price_syms": price_syms})
 
-        # 統一將價格代號中的 .TW 或 .TWO 後綴去除，以與 res_df 的純數字代號對齊
-        if market == 'tw':
-            df_prices['symbol'] = df_prices['symbol'].str.replace('.TWO', '', case=False, regex=False).str.replace('.TW', '', case=False, regex=False)
+        if market == 'tw' and not df_prices.empty:
+            df_prices['symbol'] = (
+                df_prices['symbol']
+                .str.replace('.TWO', '', case=False, regex=False)
+                .str.replace('.TW', '', case=False, regex=False)
+            )
+            df_prices = df_prices.drop_duplicates(subset=['symbol'], keep='first')
 
         res_df = res_df.merge(df_names, on='symbol', how='left')
         res_df = res_df.merge(df_prices, on='symbol', how='left')
-        
+
         res_df['name'] = res_df['name'].fillna(res_df['symbol'])
         res_df['close_price'] = res_df['close_price'].fillna(0.0)
         return res_df
@@ -640,51 +628,53 @@ class MasterSelectionService:
                 })
         
         if market == 'us':
-            # 自動為美股推薦標的補全 Metadata
-            try:
-                import yfinance as yf
-                
-                # 先取得資料庫中已有的 symbols 集合
-                check_sql = "SELECT symbol FROM stock_metadata"
-                existing_symbols = set()
-                with self.op.engine.connect() as check_conn:
-                    res = check_conn.execute(text(check_sql)).fetchall()
-                    existing_symbols = {r[0] for r in res}
-                
-                for idx, row in enumerate(df_top.to_dict(orient='records'), 1):
-                    symbol = row['symbol']
-                    if symbol in existing_symbols:
-                        continue
-                    
-                    try:
-                        logger.info(f"Auto-enriching metadata from yfinance for: {symbol}")
-                        ticker = yf.Ticker(symbol)
-                        info = ticker.info
-                        if not info:
-                            continue
-                        
-                        sector = info.get('sector', 'Other/Unknown')
-                        industry = info.get('industry', 'Other/Unknown')
-                        market_cap = info.get('marketCap', 0)
-                        
-                        upsert_sql = """
-                            INSERT INTO stock_metadata (symbol, sector, industry, market_cap)
-                            VALUES (:symbol, :sector, :industry, :market_cap)
-                            ON DUPLICATE KEY UPDATE 
-                                sector=VALUES(sector), 
-                                industry=VALUES(industry), 
-                                market_cap=VALUES(market_cap)
-                        """
-                        with self.op.engine.begin() as conn:
-                            conn.execute(text(upsert_sql), {
-                                'symbol': symbol,
-                                'sector': sector,
-                                'industry': industry,
-                                'market_cap': market_cap
-                            })
-                    except Exception as yf_err:
-                        logger.warning(f"Failed to fetch yfinance metadata for {symbol}: {yf_err}")
-            except Exception as enrich_err:
-                logger.warning(f"Auto metadata enrichment setup failed: {enrich_err}")
+            symbols_to_enrich = [str(r.get('symbol', '')).strip() for r in df_top.to_dict(orient='records') if r.get('symbol')]
+            if symbols_to_enrich:
+                threading.Thread(
+                    target=self._enrich_us_metadata_background,
+                    args=(symbols_to_enrich,),
+                    daemon=True,
+                ).start()
 
         logger.info(f"Successfully saved {master_name} selection results for {market} market.")
+
+    def _enrich_us_metadata_background(self, symbols: list) -> None:
+        """背景執行緒非阻塞補全美股推薦標的 Metadata，具備完整例外捕捉以防範連線逾時崩潰。"""
+        try:
+            import yfinance as yf
+
+            existing_symbols = set()
+            with self.op.engine.connect() as check_conn:
+                res = check_conn.execute(text("SELECT symbol FROM stock_metadata")).fetchall()
+                existing_symbols = {r[0] for r in res if r and r[0]}
+
+            missing = [s for s in symbols if s and s not in existing_symbols]
+            if not missing:
+                return
+
+            upsert_sql = text("""
+                INSERT INTO stock_metadata (symbol, sector, industry, market_cap)
+                VALUES (:symbol, :sector, :industry, :market_cap)
+                ON DUPLICATE KEY UPDATE
+                    sector=VALUES(sector),
+                    industry=VALUES(industry),
+                    market_cap=VALUES(market_cap)
+            """)
+
+            for symbol in missing:
+                try:
+                    logger.info(f"Auto-enriching metadata from yfinance in background for: {symbol}")
+                    info = yf.Ticker(symbol).info
+                    if not info:
+                        continue
+                    with self.op.engine.begin() as conn:
+                        conn.execute(upsert_sql, {
+                            'symbol': symbol,
+                            'sector': info.get('sector') or 'Other/Unknown',
+                            'industry': info.get('industry') or 'Other/Unknown',
+                            'market_cap': info.get('marketCap') or 0,
+                        })
+                except Exception as yf_err:
+                    logger.warning(f"Failed to fetch yfinance metadata for {symbol}: {yf_err}")
+        except Exception as enrich_err:
+            logger.warning(f"Background US metadata enrichment aborted safely: {enrich_err}")

@@ -185,7 +185,7 @@ CELERY_RESULT_BACKEND = os.getenv('CELERY_RESULT_BACKEND', 'redis://127.0.0.1:63
 
 from celery.schedules import crontab
 
-# Celery Beat 每日排程設定 (交易日收盤後自動觸發全市場批量重算；已停用舊版 daily-sync-wiki-index)
+# Celery Beat 每日與每週排程設定 (統一以 TIME_ZONE = Asia/Taipei 台灣時間執行)
 CELERY_BEAT_SCHEDULE = {
     'batch-valuation-tw-market-daily': {
         'task': 'valuation.tasks.batch_calculate_market_valuation',
@@ -196,6 +196,18 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'valuation.tasks.batch_calculate_market_valuation',
         'schedule': 86400.0,
         'args': ('US',),
+    },
+    'sync-tw-chips-and-margin-daily': {
+        'task': 'institutional_chips.tasks.sync_tw_chips_daily_task',
+        'schedule': crontab(hour=18, minute=15, day_of_week='mon-fri'),
+    },
+    'sync-tdcc-shareholder-weekly': {
+        'task': 'institutional_chips.tasks.sync_tdcc_weekly_task',
+        'schedule': crontab(hour=9, minute=0, day_of_week='sat'),
+    },
+    'sync-us-sec-13f-weekly': {
+        'task': 'institutional_chips.tasks.sync_sec_13f_scheduled_task',
+        'schedule': crontab(hour=7, minute=0, day_of_week='sun'),
     },
 }
 

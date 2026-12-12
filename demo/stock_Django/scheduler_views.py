@@ -19,6 +19,7 @@ if _gt_dir and os.path.isdir(_gt_dir):
 # 載入 Gemini_task 的 SQLAlchemy 核心模組
 from app.database import SessionLocal
 from app.models import Job
+from app.scheduler import _now_taipei
 from app.llm_parser import parse_natural_language_task, get_current_usage_count, DAILY_LIMIT
 
 logger = logging.getLogger("scheduler.views")
@@ -83,7 +84,7 @@ def create_job(request):
     if not name or not task_type:
         return JsonResponse({"detail": "任務名稱與類型為必填項目"}, status=400)
         
-    parsed_trigger_time = datetime.now()
+    parsed_trigger_time = _now_taipei()
     if trigger_time_str:
         try:
             parsed_trigger_time = datetime.strptime(trigger_time_str, "%Y-%m-%d %H:%M:%S")
@@ -150,7 +151,7 @@ def trigger_job_immediately(request, job_id):
             return JsonResponse({"detail": "該任務目前正在執行中，無法立即觸發"}, status=400)
             
         job.status = "pending"
-        job.trigger_time = datetime.now()
+        job.trigger_time = _now_taipei()
         job.completion_time = None
         job.duration = None
         db.commit()
