@@ -31,9 +31,13 @@ sys.exit(1)
 EOF
 fi
 
-# 自動執行資料庫遷移
-echo "[Entrypoint] 執行 Django 資料庫遷移 (migrate)..."
-python manage.py migrate --noinput
+# 自動執行資料庫遷移（支援透過 RUN_MIGRATIONS=0 讓 Worker/Beat 跳過重複檢查，縮短啟動時間）
+if [ "${RUN_MIGRATIONS:-1}" = "1" ]; then
+    echo "[Entrypoint] 執行 Django 資料庫遷移 (migrate)..."
+    python manage.py migrate --noinput && python manage.py check
+else
+    echo "[Entrypoint] RUN_MIGRATIONS=${RUN_MIGRATIONS}，略過資料庫遷移檢查。"
+fi
 
 # 生產環境自動收集靜態檔案至 staticfiles 目錄
 if [ "$COLLECT_STATIC" = "1" ] || [ "$DEBUG" = "False" ] || [ "$DEBUG" = "false" ]; then

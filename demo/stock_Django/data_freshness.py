@@ -8,18 +8,66 @@ Priority (as instructed):
 4. Financial ratios → yfinance (last resort)
 """
 
+from contextlib import contextmanager
 import logging
+import os
+import random
 import threading
 import pandas as pd
 from datetime import datetime, date, timedelta
 from sqlalchemy import text
 import time
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 # In-memory progress tracker {ticker: {status, progress, message}}
 _refresh_status: dict = {}
 _refresh_lock = threading.Lock()
+
+
+def _get_redis_client():
+    """取得跨程序共用之 Redis 連線實例，若無法連線則回傳 None。"""
+    try:
+        import redis
+        broker_url = None
+        try:
+            from django.conf import settings
+            if settings.configured:
+                broker_url = getattr(settings, 'CELERY_BROKER_URL', None)
+        except Exception:
+            pass
+        if not broker_url:
+            broker_url = os.getenv('CELERY_BROKER_URL', 'redis://127.0.0.1:6379/0')
+        client = redis.Redis.from_url(broker_url, socket_timeout=2, socket_connect_timeout=2)
+        client.ping()
+        return client
+    except Exception:
+        return None
+
+
+@contextmanager
+def _redis_distributed_lock(lock_key: str, timeout: int = 180, blocking: bool = False):
+    """
+    跨 Worker / Web 行程之 Redis 分散式互斥鎖（含降級保護）。
+    yield acquired (bool)：若 Redis 不可用則安全降級回傳 True 讓單機流程繼續運作。
+    """
+    client = _get_redis_client()
+    if client is None:
+        yield True
+        return
+
+    lock_obj = client.lock(lock_key, timeout=timeout, blocking=blocking)
+    acquired = False
+    try:
+        acquired = bool(lock_obj.acquire(blocking=blocking))
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                lock_obj.release()
+            except Exception:
+                pass
 
 
 def get_refresh_status(ticker: str) -> dict:
@@ -293,24 +341,39 @@ def refresh_data_background(ticker: str, is_tw: bool):
             if is_tw:
                 is_otc = resolve_is_otc(sql.engine, ticker)
                 if is_otc:
-                    from stock_Django.stock_investor_tpex import TPExInvestorManager
-                    tpex_mgr = TPExInvestorManager()
-                    tpex_mgr.update_tpex_investor(days_back=10)
-                    _set_status(ticker, 'running', 70, '台股上櫃三大法人與資券資料更新完成')
+                    with _redis_distributed_lock("lock:tpex_investor_sync", timeout=240, blocking=False) as acquired:
+                        if acquired:
+                            from stock_Django.stock_investor_tpex import TPExInvestorManager
+                            tpex_mgr = TPExInvestorManager()
+                            tpex_mgr.update_tpex_investor(days_back=10)
+                            _set_status(ticker, 'running', 70, '台股上櫃三大法人與資券資料更新完成')
+                        else:
+                            logger.info(f"[Lock] 另一 Worker 正在更新上櫃三大法人，跳過 {ticker} 重複全市場寫入。")
+                            _set_status(ticker, 'running', 70, '台股上櫃三大法人同步已由其他任務執行中')
                 else:
-                    from stock_Django.stock_investor import StockInvestorManager
-                    from stock_Django.sync_margin_cli import fetch_twse_margin, save_margin_data_to_db
-                    inv_mgr = StockInvestorManager()
-                    inv_mgr.update_investor_data()
-                    margin_rows = fetch_twse_margin()
-                    if margin_rows:
-                        save_margin_data_to_db(margin_rows)
-                    _set_status(ticker, 'running', 70, '台股上市三大法人與資券資料更新完成')
+                    with _redis_distributed_lock("lock:twse_investor_sync", timeout=240, blocking=False) as acquired:
+                        if acquired:
+                            from stock_Django.stock_investor import StockInvestorManager
+                            from stock_Django.sync_margin_cli import fetch_twse_margin, save_margin_data_to_db
+                            inv_mgr = StockInvestorManager()
+                            inv_mgr.update_investor_data()
+                            margin_rows = fetch_twse_margin()
+                            if margin_rows:
+                                save_margin_data_to_db(margin_rows)
+                            _set_status(ticker, 'running', 70, '台股上市三大法人與資券資料更新完成')
+                        else:
+                            logger.info(f"[Lock] 另一 Worker 正在更新上市三大法人，跳過 {ticker} 重複全市場寫入。")
+                            _set_status(ticker, 'running', 70, '台股上市三大法人同步已由其他任務執行中')
             else:
-                from stock_Django.stock_investor_us import USStockInvestorManager
-                us_mgr = USStockInvestorManager()
-                us_mgr.update_investor_db([ticker])
-                _set_status(ticker, 'running', 70, '美股法人持股更新完成')
+                with _redis_distributed_lock(f"lock:us_investor_sync:{ticker}", timeout=180, blocking=False) as acquired:
+                    if acquired:
+                        from stock_Django.stock_investor_us import USStockInvestorManager
+                        us_mgr = USStockInvestorManager()
+                        us_mgr.update_investor_db([ticker])
+                        _set_status(ticker, 'running', 70, '美股法人持股更新完成')
+                    else:
+                        logger.info(f"[Lock] 另一 Worker 正在更新 {ticker} 美股籌碼，略過重複寫入。")
+                        _set_status(ticker, 'running', 70, f'{ticker} 美股籌碼更新進行中')
         except Exception as e:
             logger.error(f"Investor refresh error for {ticker}: {e}")
             _set_status(ticker, 'running', 70, f'法人資料更新失敗: {e}')
@@ -358,10 +421,27 @@ def trigger_refresh_if_stale(ticker: str, is_tw: bool, engine) -> bool:
     if ticker in _investor_cooldown and (time.time() - _investor_cooldown[ticker]) < 600:
         return False
 
+    redis_client = _get_redis_client()
+    cooldown_key = f"freshness:cooldown:{ticker}"
+    if redis_client is not None:
+        try:
+            if redis_client.get(cooldown_key):
+                return False
+        except Exception:
+            pass
+
     ohlcv_fresh, ohlcv_date = check_ohlcv_freshness(engine, ticker, is_tw)
     investor_fresh, inv_date = check_investor_freshness(engine, ticker, is_tw)
 
     if not ohlcv_fresh or not investor_fresh:
+        # 跨行程去重鎖：確保同一標的 10 分鐘內僅觸發一次背景更新
+        if redis_client is not None:
+            try:
+                if not redis_client.set(cooldown_key, "1", nx=True, ex=600):
+                    return False
+            except Exception:
+                pass
+
         reason = []
         if not ohlcv_fresh: reason.append(f"OHLCV stale (last: {ohlcv_date})")
         if not investor_fresh: reason.append(f"Investor stale (last: {inv_date})")
@@ -604,181 +684,351 @@ def refresh_us_investor_background(tickers: list = None):
         _set_status(label, 'error', 0, f'更新失敗: {e}')
 
 
-def sync_market_metrics_task(engine) -> dict:
-    """
-    定期（每日下午 5:00）同步台股（由 twse-cli / tpex-cli）與美股（由 yfinance）的最新指標，
-    並大量寫入 stock_metrics 資料表。
-    """
-    import os
-    import subprocess
-    import json
-    import re
-    import time
-    from pathlib import Path
+def _resolve_cli_executable(folder_name: str, win_exe: str, unix_exe: str) -> str:
+    """解析 twse-cli / tpex-cli 執行檔路徑，找不到有效檔案時回傳空字串。"""
     import platform
-    from sqlalchemy import text
-    import yfinance as yf
-    from curl_cffi.requests import Session as CurlSession
-
-    logger.info("[Metrics] Starting sync_market_metrics_task...")
-    summary = {"tw_synced": 0, "us_synced": 0, "errors": []}
+    from pathlib import Path
 
     current_file_dir = Path(__file__).resolve().parent
-    _CLI_BASE_DIR = current_file_dir.parents[1] / "twse-cli-v2" / "bin"
-    _CLI_EXE = str(_CLI_BASE_DIR / ("twse-cli.exe" if platform.system() == "Windows" else "twse-cli"))
-    if not Path(_CLI_EXE).exists():
-        _CLI_EXE = r"e:\Infinity\mydjango\twse-cli-v2\bin\twse-cli.exe"
+    is_win = platform.system() == "Windows"
+    bin_name = win_exe if is_win else unix_exe
+    candidates = [
+        current_file_dir.parents[1] / folder_name / "bin" / bin_name,
+        current_file_dir.parents[0] / folder_name / "bin" / bin_name,
+    ]
+    if is_win:
+        candidates.append(Path(r"e:\Infinity\mydjango") / folder_name / "bin" / win_exe)
 
-    _TPEX_CLI_BASE_DIR = current_file_dir.parents[1] / "tpex-cli" / "bin"
-    _TPEX_CLI_EXE = str(_TPEX_CLI_BASE_DIR / ("tpex-pp-cli.exe" if platform.system() == "Windows" else "tpex-pp-cli"))
-    if not Path(_TPEX_CLI_EXE).exists():
-        _TPEX_CLI_EXE = r"e:\Infinity\mydjango\tpex-cli\bin\tpex-pp-cli.exe"
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return ""
 
-    def safe_float(val):
+
+def fetch_tw_market_metrics_all(source: str = "twse") -> list[dict]:
+    """
+    取得台股上市 (twse) 或上櫃 (tpex) 全市場估值指標原始清單。
+    優先使用本機 CLI；若容器環境無可用執行檔（如 Linux 無 .exe），自動改用官方 OpenAPI HTTPS 端點備援。
+    """
+    import json
+    import re
+    import subprocess
+    from pathlib import Path
+    import requests
+
+    source_norm = (source or "twse").strip().lower()
+    if source_norm == "tpex":
+        exe_path = _resolve_cli_executable("tpex-cli", "tpex-pp-cli.exe", "tpex-pp-cli")
+        cli_args = ["tpex-mainboard-peratio-analysis", "list", "--json", "--no-color", "--no-input", "--yes"]
+        openapi_url = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
+    else:
+        exe_path = _resolve_cli_executable("twse-cli-v2", "twse-cli.exe", "twse-cli")
+        cli_args = ["exchange-report", "list-exchangereport-3", "--json", "--no-color", "--no-input", "--yes"]
+        openapi_url = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
+
+    if exe_path and Path(exe_path).is_file():
         try:
-            return float(val) if val and str(val).strip() not in ["", "-", "N/A"] else None
-        except:
-            return None
-
-    # --- 台股上市 ---
-    if Path(_CLI_EXE).exists():
-        try:
-            cmd = [_CLI_EXE, "exchange-report", "list-exchangereport-3",
-                   "--json", "--no-color", "--no-input", "--yes"]
-            process = subprocess.run(cmd, capture_output=True, timeout=60)
+            process = subprocess.run([exe_path] + cli_args, capture_output=True, timeout=60)
             raw_text = process.stdout.decode("utf-8", errors="replace")
             cleaned = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', raw_text)
             parsed = json.loads(cleaned)
-            all_stocks = parsed.get("results", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+            if isinstance(parsed, dict):
+                rows = parsed.get("results", []) or parsed.get("data", [])
+            elif isinstance(parsed, list):
+                rows = parsed
+            else:
+                rows = []
+            if rows:
+                return rows
+        except Exception as exc:
+            logger.warning(f"[Metrics] {source_norm}-cli 執行或解析失敗，改用 OpenAPI 備援: {exc}")
 
-            tw_data = []
-            for item in all_stocks:
-                symbol = str(item.get("Code", item.get("證券代號", ""))).strip()
-                if not symbol:
-                    continue
-                pe = safe_float(item.get("PEratio"))
-                pb = safe_float(item.get("PBratio"))
-                dy = safe_float(item.get("DividendYield"))
-                tw_data.append({"market": "tw", "symbol": symbol, "pe": pe, "pb": pb, "dy": dy})
-
-            if tw_data:
-                query = text("""
-                    INSERT INTO stock_metrics (market, symbol, pe, pb, dividend_yield, updated_at)
-                    VALUES (:market, :symbol, :pe, :pb, :dy, NOW())
-                    ON DUPLICATE KEY UPDATE
-                        pe = VALUES(pe),
-                        pb = VALUES(pb),
-                        dividend_yield = VALUES(dividend_yield),
-                        updated_at = NOW()
-                """)
-                with engine.connect() as conn:
-                    batch_size = 100
-                    for i in range(0, len(tw_data), batch_size):
-                        batch = tw_data[i:i+batch_size]
-                        conn.execute(query, batch)
-                    conn.commit()
-                summary["tw_synced"] += len(tw_data)
-                logger.info(f"[Metrics] Synced {len(tw_data)} TWSE stock metrics.")
-        except Exception as e:
-            logger.error(f"Failed to sync TWSE metrics: {e}")
-            summary["errors"].append(f"TWSE sync error: {str(e)}")
-    else:
-        logger.warning(f"twse-cli not found at {_CLI_EXE}")
-
-    # --- 台股上櫃 ---
-    if Path(_TPEX_CLI_EXE).exists():
-        try:
-            cmd = [_TPEX_CLI_EXE, "tpex-mainboard-peratio-analysis", "list",
-                   "--json", "--no-color", "--no-input", "--yes"]
-            process = subprocess.run(cmd, capture_output=True, timeout=60)
-            raw_text = process.stdout.decode("utf-8", errors="replace")
-            cleaned = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', raw_text)
-            parsed = json.loads(cleaned)
-            all_stocks = parsed.get("results", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
-
-            tw_otc_data = []
-            for item in all_stocks:
-                symbol = str(item.get("SecuritiesCompanyCode", "")).strip()
-                if not symbol:
-                    continue
-                pe = safe_float(item.get("PriceEarningRatio"))
-                pb = safe_float(item.get("PriceBookRatio"))
-                dy = safe_float(item.get("YieldRatio"))
-                tw_otc_data.append({"market": "tw", "symbol": symbol, "pe": pe, "pb": pb, "dy": dy})
-
-            if tw_otc_data:
-                query = text("""
-                    INSERT INTO stock_metrics (market, symbol, pe, pb, dividend_yield, updated_at)
-                    VALUES (:market, :symbol, :pe, :pb, :dy, NOW())
-                    ON DUPLICATE KEY UPDATE
-                        pe = VALUES(pe),
-                        pb = VALUES(pb),
-                        dividend_yield = VALUES(dividend_yield),
-                        updated_at = NOW()
-                """)
-                with engine.connect() as conn:
-                    batch_size = 100
-                    for i in range(0, len(tw_otc_data), batch_size):
-                        batch = tw_otc_data[i:i+batch_size]
-                        conn.execute(query, batch)
-                    conn.commit()
-                summary["tw_synced"] += len(tw_otc_data)
-                logger.info(f"[Metrics] Synced {len(tw_otc_data)} TPEx stock metrics.")
-        except Exception as e:
-            logger.error(f"Failed to sync TPEx metrics: {e}")
-            summary["errors"].append(f"TPEx sync error: {str(e)}")
-    else:
-        logger.warning(f"tpex-cli not found at {_TPEX_CLI_EXE}")
-
-    # --- 美股 ---
     try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; StockAIG/1.0)",
+            "Accept": "application/json",
+        }
+        resp = requests.get(openapi_url, headers=headers, timeout=20)
+        resp.raise_for_status()
+        parsed = resp.json()
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict):
+            return parsed.get("results", []) or parsed.get("data", []) or []
+    except Exception as exc:
+        logger.warning(f"[Metrics] {source_norm.upper()} OpenAPI HTTP 備援抓取失敗: {exc}")
+    return []
+
+
+def upsert_stock_metrics_rows(engine, rows: list[dict]) -> int:
+    """
+    將清洗後的台美股指標批次寫入 stock_metrics 資料表，含 NaN/Inf 防護與 Deadlock (1213) 指數退避重試。
+    """
+    from stock_Django.mySQL_OP import clean_finite_float, retry_on_deadlock
+
+    if not rows:
+        return 0
+
+    cleaned_rows = []
+    for item in rows:
+        symbol = str(item.get("symbol", "")).strip().upper()
+        market = str(item.get("market", "")).strip().lower()
+        if not symbol or not market:
+            continue
+        cleaned_rows.append({
+            "market": market,
+            "symbol": symbol,
+            "pe": clean_finite_float(item.get("pe"), round_digits=4),
+            "pb": clean_finite_float(item.get("pb"), round_digits=4),
+            "dy": clean_finite_float(item.get("dy"), round_digits=4),
+        })
+
+    if not cleaned_rows:
+        return 0
+
+    query = text("""
+        INSERT INTO stock_metrics (market, symbol, pe, pb, dividend_yield, updated_at)
+        VALUES (:market, :symbol, :pe, :pb, :dy, NOW())
+        ON DUPLICATE KEY UPDATE
+            pe = VALUES(pe),
+            pb = VALUES(pb),
+            dividend_yield = VALUES(dividend_yield),
+            updated_at = NOW()
+    """)
+
+    batch_size = 100
+    for i in range(0, len(cleaned_rows), batch_size):
+        batch = cleaned_rows[i:i + batch_size]
+
+        def _write_batch() -> None:
+            with engine.begin() as conn:
+                conn.execute(query, batch)
+
+        retry_on_deadlock(_write_batch, max_retries=3, op_name=f"stock_metrics[{i}:{i + len(batch)}]")
+
+    return len(cleaned_rows)
+
+
+def _fetch_us_metric_from_yfinance(ticker: str, yf_session) -> Optional[dict]:
+    """透過 yfinance 取得單一美股 PE/PB/殖利率，內含 HTTP 429 頻率限制退避與 NaN/Inf 清洗。"""
+    import yfinance as yf
+    from stock_Django.mySQL_OP import clean_finite_float
+
+    clean_ticker = str(ticker or "").strip().upper()
+    if not clean_ticker:
+        return None
+
+    for attempt in range(2):
+        try:
+            t_obj = yf.Ticker(clean_ticker, session=yf_session)
+            info = t_obj.info or {}
+            pe = clean_finite_float(info.get('trailingPE'), round_digits=4)
+            pb = clean_finite_float(info.get('priceToBook'), round_digits=4)
+            raw_dy = clean_finite_float(info.get('dividendYield'))
+            dy = clean_finite_float(raw_dy * 100, round_digits=4) if raw_dy is not None else None
+            return {"market": "us", "symbol": clean_ticker, "pe": pe, "pb": pb, "dy": dy}
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if ("429" in err_msg or "too many requests" in err_msg) and attempt == 0:
+                backoff = random.uniform(8.0, 15.0)
+                logger.warning(f"[Metrics] {clean_ticker} 觸發 yfinance 429 頻率限制，等待 {backoff:.1f}s 後重試...")
+                time.sleep(backoff)
+                continue
+            logger.warning(f"Failed to fetch metrics for US ticker {clean_ticker}: {exc}")
+            return None
+    return None
+
+
+def sync_single_tw_metric(engine, symbol: str, is_otc: Optional[bool] = None) -> dict:
+    """同步單一台股的 PE / PB / 殖利率至 stock_metrics。"""
+    clean_sym = str(symbol or "").strip().upper().replace(".TWO", "").replace(".TW", "")
+    if not clean_sym:
+        return {"synced": 0, "metrics": {}}
+
+    if is_otc is None:
+        is_otc = resolve_is_otc(engine, symbol)
+
+    source = "tpex" if is_otc else "twse"
+    all_rows = fetch_tw_market_metrics_all(source)
+    row_to_upsert = None
+    for item in all_rows:
+        code_key = "SecuritiesCompanyCode" if is_otc else "Code"
+        item_sym = str(item.get(code_key, item.get("證券代號", ""))).strip().upper()
+        if item_sym == clean_sym:
+            if is_otc:
+                row_to_upsert = {
+                    "market": "tw",
+                    "symbol": clean_sym,
+                    "pe": item.get("PriceEarningRatio"),
+                    "pb": item.get("PriceBookRatio"),
+                    "dy": item.get("YieldRatio"),
+                }
+            else:
+                row_to_upsert = {
+                    "market": "tw",
+                    "symbol": clean_sym,
+                    "pe": item.get("PEratio"),
+                    "pb": item.get("PBratio"),
+                    "dy": item.get("DividendYield"),
+                }
+            break
+
+    if not row_to_upsert:
+        return {"synced": 0, "metrics": {}}
+
+    count = upsert_stock_metrics_rows(engine, [row_to_upsert])
+    return {"synced": count, "metrics": row_to_upsert}
+
+
+def _fallback_us_metric_from_db(engine, symbol: str) -> Optional[dict]:
+    """當 yfinance 失敗或版本不相容時，改由本地 stock_cost_us 與 financial_raw_us 計算 PE/PB。"""
+    from stock_Django.mySQL_OP import clean_finite_float
+    from stock_Django.fundamental_collector import FundamentalDataCollector
+
+    clean_sym = str(symbol or "").strip().upper()
+    if not clean_sym:
+        return None
+    try:
+        latest_price = None
         with engine.connect() as conn:
-            # 僅獲取已載入歷史價格的活躍美股，防止大批量查詢觸發 yfinance 限流
-            rows = conn.execute(text("SELECT DISTINCT number FROM stock_cost_us")).fetchall()
-            us_symbols = [r[0].strip().upper() for r in rows if r[0]]
+            price_row = conn.execute(
+                text("SELECT Close FROM stock_cost_us WHERE number = :sym ORDER BY Date DESC LIMIT 1"),
+                {"sym": clean_sym},
+            ).fetchone()
+            if price_row and price_row[0] is not None:
+                latest_price = clean_finite_float(price_row[0])
 
-        if us_symbols:
-            logger.info(f"[Metrics] Syncing metrics for {len(us_symbols)} US stocks using yfinance...")
-            yf_session = CurlSession(verify=False)
-            us_data = []
-            for ticker in us_symbols:
-                try:
-                    t_obj = yf.Ticker(ticker, session=yf_session)
-                    info = t_obj.info
-                    pe = info.get('trailingPE')
-                    pb = info.get('priceToBook')
-                    dy = info.get('dividendYield')
-                    if dy is not None:
-                        dy = float(dy) * 100
-                    pe = float(pe) if pe is not None else None
-                    pb = float(pb) if pb is not None else None
+        class _EngineHolder:
+            def __init__(self, eng):
+                self.sql_op = type("SqlOp", (), {"engine": eng})()
 
-                    us_data.append({"market": "us", "symbol": ticker, "pe": pe, "pb": pb, "dy": dy})
-                    time.sleep(0.5)
-                except Exception as e_t:
-                    logger.warning(f"Failed to fetch metrics for US ticker {ticker}: {e_t}")
+        fund = FundamentalDataCollector.collect_fundamentals(
+            ticker=clean_sym,
+            valuation_symbol=clean_sym,
+            is_tw=False,
+            latest_price=latest_price,
+            service=_EngineHolder(engine),
+        )
+        pe = clean_finite_float(fund.get("pe"), round_digits=4)
+        pb = clean_finite_float(fund.get("pb"), round_digits=4)
+        dy = clean_finite_float(fund.get("dividend_yield"), round_digits=4)
+        if pe is None and pb is None and dy is None:
+            return None
+        return {"market": "us", "symbol": clean_sym, "pe": pe, "pb": pb, "dy": dy}
+    except Exception as exc:
+        logger.debug(f"[Metrics] {clean_sym} 本地 DB 基本面指標計算備援失敗: {exc}")
+        return None
 
-            if us_data:
-                query = text("""
-                    INSERT INTO stock_metrics (market, symbol, pe, pb, dividend_yield, updated_at)
-                    VALUES (:market, :symbol, :pe, :pb, :dy, NOW())
-                    ON DUPLICATE KEY UPDATE
-                        pe = VALUES(pe),
-                        pb = VALUES(pb),
-                        dividend_yield = VALUES(dividend_yield),
-                        updated_at = NOW()
-                """)
+
+def sync_single_us_metric(engine, symbol: str) -> dict:
+    """同步單一美股的 PE / PB / 殖利率至 stock_metrics（yfinance 失敗時自動降級本地 DB 計算）。"""
+    from curl_cffi.requests import Session as CurlSession
+
+    clean_sym = str(symbol or "").strip().upper()
+    if not clean_sym:
+        return {"synced": 0, "metrics": {}}
+
+    yf_session = CurlSession(verify=False)
+    metric = _fetch_us_metric_from_yfinance(clean_sym, yf_session)
+    if not metric or (metric.get("pe") is None and metric.get("pb") is None and metric.get("dy") is None):
+        fallback_metric = _fallback_us_metric_from_db(engine, clean_sym)
+        if fallback_metric:
+            metric = fallback_metric
+
+    if not metric:
+        return {"synced": 0, "metrics": {}}
+
+    count = upsert_stock_metrics_rows(engine, [metric])
+    return {"synced": count, "metrics": metric}
+
+
+def sync_market_metrics_task(engine, market: str = "all") -> dict:
+    """
+    定期同步台股（TWSE/TPEx CLI 或 OpenAPI 備援）與美股（yfinance）的最新估值指標，
+    並安全寫入 stock_metrics 資料表。支援 market='all' | 'tw' | 'us'。
+    """
+    from curl_cffi.requests import Session as CurlSession
+
+    market_norm = (market or "all").strip().lower()
+    logger.info(f"[Metrics] Starting sync_market_metrics_task (market={market_norm})...")
+    summary = {"tw_synced": 0, "us_synced": 0, "errors": [], "skipped": False}
+
+    with _redis_distributed_lock(f"lock:sync_market_metrics:{market_norm}", timeout=240, blocking=False) as acquired:
+        if not acquired:
+            logger.info(f"[Metrics] 另一任務正在同步 market={market_norm} 指標，本次略過重複寫入。")
+            summary["skipped"] = True
+            return summary
+
+        # --- 台股上市 + 上櫃 ---
+        if market_norm in ("all", "tw"):
+            try:
+                twse_raw = fetch_tw_market_metrics_all("twse")
+                tw_data = [
+                    {
+                        "market": "tw",
+                        "symbol": str(item.get("Code", item.get("證券代號", ""))).strip(),
+                        "pe": item.get("PEratio"),
+                        "pb": item.get("PBratio"),
+                        "dy": item.get("DividendYield"),
+                    }
+                    for item in twse_raw
+                    if str(item.get("Code", item.get("證券代號", ""))).strip()
+                ]
+                written = upsert_stock_metrics_rows(engine, tw_data)
+                summary["tw_synced"] += written
+                logger.info(f"[Metrics] Synced {written} TWSE stock metrics.")
+            except Exception as e:
+                logger.error(f"Failed to sync TWSE metrics: {e}")
+                summary["errors"].append(f"TWSE sync error: {str(e)}")
+
+            try:
+                tpex_raw = fetch_tw_market_metrics_all("tpex")
+                tw_otc_data = [
+                    {
+                        "market": "tw",
+                        "symbol": str(item.get("SecuritiesCompanyCode", "")).strip(),
+                        "pe": item.get("PriceEarningRatio"),
+                        "pb": item.get("PriceBookRatio"),
+                        "dy": item.get("YieldRatio"),
+                    }
+                    for item in tpex_raw
+                    if str(item.get("SecuritiesCompanyCode", "")).strip()
+                ]
+                written = upsert_stock_metrics_rows(engine, tw_otc_data)
+                summary["tw_synced"] += written
+                logger.info(f"[Metrics] Synced {written} TPEx stock metrics.")
+            except Exception as e:
+                logger.error(f"Failed to sync TPEx metrics: {e}")
+                summary["errors"].append(f"TPEx sync error: {str(e)}")
+
+        # --- 美股 ---
+        if market_norm in ("all", "us"):
+            try:
                 with engine.connect() as conn:
-                    batch_size = 100
-                    for i in range(0, len(us_data), batch_size):
-                        batch = us_data[i:i+batch_size]
-                        conn.execute(query, batch)
-                    conn.commit()
-                summary["us_synced"] += len(us_data)
-                logger.info(f"[Metrics] Synced {len(us_data)} US stock metrics.")
-    except Exception as e:
-        logger.error(f"Failed to sync US metrics: {e}")
-        summary["errors"].append(f"US sync error: {str(e)}")
+                    # 僅獲取已載入歷史價格的活躍美股，防止大批量查詢觸發 yfinance 限流
+                    rows = conn.execute(text("SELECT DISTINCT number FROM stock_cost_us")).fetchall()
+                    us_symbols = [r[0].strip().upper() for r in rows if r[0]]
+
+                if us_symbols:
+                    logger.info(f"[Metrics] Syncing metrics for {len(us_symbols)} US stocks using yfinance...")
+                    yf_session = CurlSession(verify=False)
+                    us_data = []
+                    for ticker in us_symbols:
+                        metric = _fetch_us_metric_from_yfinance(ticker, yf_session)
+                        if not metric or (metric.get("pe") is None and metric.get("pb") is None and metric.get("dy") is None):
+                            fallback_metric = _fallback_us_metric_from_db(engine, ticker)
+                            if fallback_metric:
+                                metric = fallback_metric
+                        if metric:
+                            us_data.append(metric)
+                        time.sleep(random.uniform(0.6, 1.3))
+
+                    written = upsert_stock_metrics_rows(engine, us_data)
+                    summary["us_synced"] += written
+                    logger.info(f"[Metrics] Synced {written} US stock metrics.")
+            except Exception as e:
+                logger.error(f"Failed to sync US metrics: {e}")
+                summary["errors"].append(f"US sync error: {str(e)}")
 
     return summary
 

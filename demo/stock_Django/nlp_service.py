@@ -1,16 +1,39 @@
 import os
-import torch
 import logging
 import pandas as pd
 import numpy as np
 from typing import Optional, List, Dict, Any
-from transformers import BertTokenizer, BertForSequenceClassification
 try:
     from ckiptagger import WS, POS, NER
     HAS_CKIP_PKG = True
 except ImportError:
     HAS_CKIP_PKG = False
 from dotenv import load_dotenv
+
+# 延遲載入重型依賴（避免容器啟動、migrate 或輕量降級模式時載入 PyTorch / TensorFlow）
+torch = None
+BertTokenizer = None
+BertForSequenceClassification = None
+
+
+def _ensure_nlp_dependencies() -> bool:
+    """僅於實際需載入本機 BERT 模型時才動態匯入 torch 與 transformers。"""
+    global torch, BertTokenizer, BertForSequenceClassification
+    if torch is not None and BertTokenizer is not None and BertForSequenceClassification is not None:
+        return True
+    try:
+        import torch as _torch
+        from transformers import (
+            BertTokenizer as _BertTokenizer,
+            BertForSequenceClassification as _BertForSequenceClassification,
+        )
+        torch = _torch
+        BertTokenizer = _BertTokenizer
+        BertForSequenceClassification = _BertForSequenceClassification
+        return True
+    except ImportError as exc:
+        logger.warning(f"無法載入 PyTorch / Transformers 相依套件，切換為輕量級降級模式: {exc}")
+        return False
 
 load_dotenv()
 
@@ -33,7 +56,7 @@ class NLPService:
         if self._initialized:
             return
             
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = "cpu"
         self.model_dir = os.getenv('MODEL_DIR', 'E:/Infinity/webbug/')
         self.ckip_data_dir = os.getenv('CKIP_DATA_DIR', 'E:/Infinity/webbug/data')
         
@@ -41,13 +64,21 @@ class NLPService:
         self.bert_tokenizer_path = os.path.join(self.model_dir, 'final_tokenizer_stock_news_BERT_1k')
         self.bert_model_path = os.path.join(self.model_dir, 'final_model_stock_news_BERT_1k')
         
-        # 防禦性檢查：若本地模型目錄或權重檔不存在，則優雅切換為降級模式，不拋出 HuggingFace 例外
+        # 防禦性檢查：若本地模型目錄或權重檔不存在，直接切換降級模式，不匯入重型 ML 套件
         if not os.path.exists(self.model_dir) or not os.path.exists(self.bert_model_path):
             logger.warning(f"本地 BERT 模型路徑不存在 ({self.bert_model_path})，NLP 服務已平穩切換為輕量級降級模式。")
             self._initialized = False
             self.has_ckip = False
             self.stop_words = []
             return
+
+        if not _ensure_nlp_dependencies():
+            self._initialized = False
+            self.has_ckip = False
+            self.stop_words = []
+            return
+
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         try:
             logger.info(f"正在從 {self.bert_model_path} 載入 BERT 模型 (設備: {self.device})...")

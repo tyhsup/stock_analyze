@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import closing
 import pandas as pd
 from playwright.sync_api import sync_playwright
 from .mySQL_OP import OP_Fun
@@ -22,10 +23,13 @@ def scrape_tw_financials_playwright(symbol, year, quarter):
     all_items = []
     
     with sync_playwright() as p:
-        # 開啟瀏覽器，若要觀察可設 headless=False
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context()
-        page = context.new_page()
+        # 容器環境需加入 --no-sandbox 與 --disable-dev-shm-usage 防止 Chromium 啟動崩潰
+        with closing(p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        )) as browser:
+            context = browser.new_context()
+            page = context.new_page()
         
         for stmt_type, url in urls.items():
             print(f"Scraping {stmt_type} for {symbol} {year}Q{quarter}...")
@@ -134,8 +138,6 @@ def scrape_tw_financials_playwright(symbol, year, quarter):
             
             # 避免觸發反爬蟲
             smart_delay(3, 5)
-            
-        browser.close()
         
     return pd.DataFrame(all_items)
 
@@ -152,9 +154,12 @@ def scrape_tw_financials_multi(symbol, periods: list):
     all_items = []
     
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context()
-        page = context.new_page()
+        with closing(p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        )) as browser:
+            context = browser.new_context()
+            page = context.new_page()
         
         for year, quarter in periods:
             roc_year = year - 1911
@@ -231,8 +236,6 @@ def scrape_tw_financials_multi(symbol, periods: list):
                 except Exception as e:
                     logger.error(f"Error {symbol} {year}Q{quarter} {stmt_type}: {e}")
                 smart_delay(2, 4) # Delay between types/periods
-                
-        browser.close()
     return pd.DataFrame(all_items)
 
 if __name__ == "__main__":

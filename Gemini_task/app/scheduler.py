@@ -34,6 +34,11 @@ MUTEX_GROUPS = [
         "daily_news_update",
         "tw_news_daily",
         "us_news_daily"
+    },
+    {
+        "fundamental_update",
+        "tw_fundamental_update",
+        "us_fundamental_update"
     }
 ]
 

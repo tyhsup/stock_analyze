@@ -19,7 +19,8 @@ def get_us_stock_list():
     url = "https://www.sec.gov/files/company_tickers.json"
     headers = {"User-Agent": SEC_HEADERS["User-Agent"]}
     
-    res = requests.get(url, headers=headers)
+    res = requests.get(url, headers=headers, timeout=20)
+    res.raise_for_status()
     data = res.json()
     
     # 轉換成 DataFrame
@@ -39,7 +40,7 @@ def scrape_us_financials(symbol, cik):
     url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
     
     try:
-        res = requests.get(url, headers=SEC_HEADERS)
+        res = requests.get(url, headers=SEC_HEADERS, timeout=25)
         if res.status_code != 200:
             print(f"DEBUG: SEC API Error {res.status_code} for {symbol}")
             return pd.DataFrame()
@@ -65,9 +66,21 @@ def scrape_us_financials(symbol, cik):
                         
                     year = entry.get('fy')
                     quarter_val = entry.get('fp') # Q1, Q2, Q3, FY
+                    if not year or not quarter_val:
+                        continue
                     
-                    # 轉換 FY 為第 4 季
-                    quarter = 4 if quarter_val == 'FY' else int(quarter_val[1])
+                    # 轉換 FY 為第 4 季，並防禦非標準 fp 值 (例如 CY / None)
+                    q_str = str(quarter_val).strip().upper()
+                    if q_str == 'FY':
+                        quarter = 4
+                    elif len(q_str) == 2 and q_str.startswith('Q') and q_str[1].isdigit():
+                        quarter = int(q_str[1])
+                    else:
+                        continue
+
+                    val = entry.get('val')
+                    if val is None or isinstance(val, bool):
+                        continue
                     
                     # 判斷財報類型 (更完善的映射)
                     concept_low = concept.lower()

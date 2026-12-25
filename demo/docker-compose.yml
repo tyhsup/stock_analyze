@@ -32,6 +32,8 @@ services:
       - PYTHONUNBUFFERED=1
       - DEBUG=True
       - COLLECT_STATIC=0
+      - RUN_MIGRATIONS=1
+      - PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers
       - OLLAMA_BASE_URL=http://host.docker.internal:11434
       - LLM_AUTO_DISCOVERY=True
       - LLM_REGISTRY_TTL=900
@@ -49,6 +51,12 @@ services:
       db:
         condition: service_healthy
         required: false
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health/?type=liveness || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
     # WSL2 / NVIDIA GPU 直通硬體加速
     deploy:
       resources:
@@ -110,7 +118,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: stock_celery_worker_dev
-    command: celery -A demo worker -l info
+    command: celery -A demo worker -l info --concurrency=4
     restart: unless-stopped
     volumes:
       - .:/app
@@ -120,6 +128,8 @@ services:
       - .env
     environment:
       - TZ=Asia/Taipei
+      - RUN_MIGRATIONS=0
+      - PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
@@ -130,6 +140,12 @@ services:
       db:
         condition: service_healthy
         required: false
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A demo inspect ping -d celery@$$HOSTNAME -t 5 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     deploy:
       resources:
         reservations:
@@ -155,6 +171,7 @@ services:
       - .env
     environment:
       - TZ=Asia/Taipei
+      - RUN_MIGRATIONS=0
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any
 
 # Adapt imports for Django environment
-from stock_Django.mySQL_OP import OP_Fun
+from stock_Django.mySQL_OP import OP_Fun, clean_finite_float, retry_on_deadlock
 
 logger = logging.getLogger(__name__)
 
@@ -802,28 +802,9 @@ class FinancialDataLoader:
         """
         pass
 
-    def _get_twse_cli_info(self) -> dict:
-        """
-        內部方法：透過 twse-cli 取得台股當前市場指標 (PE, PB, Dividend Yield)。
-        僅適用於台灣市場股票 (self.market == 'tw')。
-
-        快取策略：使用模組級別的 Dict 快取，TTL = 1 小時，
-        避免頻繁啟動 CLI 子進程消耗系統資源。
-
-        回傳值：
-            dict 包含以下鍵值（皆為 float 或 None）：
-                'pe'            本益比 (Price-to-Earnings Ratio)
-                'pb'            股價淨值比 (Price-to-Book Ratio)
-                'dividend_yield' 現金殖利率 (%)
-            若查無資料或執行失敗則回傳空 dict {}。
-        """
-        if self.market != 'tw':
-            return {}
-
-        cache_key = "twse_cli_bwibbu_all"
+    def _fetch_tw_metrics_cached(self, source: str, cache_key: str, mem_cache: dict, ttl_seconds: int) -> list:
+        """共用台股市場指標查詢 (Redis/Django Cache -> In-Process Cache -> CLI/OpenAPI 備援)。"""
         now = time.time()
-
-        # 嘗試從 Django Cache 讀取 (若 Django 環境可用)
         all_stocks = None
         try:
             from django.core.cache import cache as django_cache
@@ -831,59 +812,41 @@ class FinancialDataLoader:
         except Exception:
             pass
 
-        # 若 Django Cache miss，嘗試 in-process dict 快取
         if not all_stocks:
-            cached = _TWSE_CLI_CACHE.get(cache_key)
-            if cached and (now - cached.get("ts", 0)) < _TWSE_CLI_CACHE_TTL_SECONDS:
+            cached = mem_cache.get(cache_key)
+            if cached and (now - cached.get("ts", 0)) < ttl_seconds:
                 all_stocks = cached["data"]
 
-        # 快取完全 miss，呼叫 CLI
         if not all_stocks:
-            if not Path(_CLI_EXE).exists():
-                logger.warning(f"twse-cli 不存在於路徑：{_CLI_EXE}，PE/PB 降級使用歷史計算。")
-                return {}
+            from stock_Django.data_freshness import fetch_tw_market_metrics_all
+            all_stocks = fetch_tw_market_metrics_all(source)
+            if all_stocks:
+                mem_cache[cache_key] = {"data": all_stocks, "ts": now}
+                try:
+                    from django.core.cache import cache as django_cache
+                    django_cache.set(cache_key, all_stocks, ttl_seconds)
+                except Exception:
+                    pass
 
-            cmd = [_CLI_EXE, "exchange-report", "list-exchangereport-3",
-                   "--json", "--no-color", "--no-input", "--yes"]
-            try:
-                process = subprocess.run(
-                    cmd,
-                    capture_output=True,  # bytes mode; 避免 text= 引起的編碼錯誤
-                    timeout=30
-                )
-                # 手動 decode 並容忍無效字元，再移除 JSON 不允許的控制字元
-                raw_text = process.stdout.decode("utf-8", errors="replace")
-                # 移除 U+0000–U+001F 中不合法的 JSON 控制字元（保留 \t \n \r）
-                import re as _re
-                cleaned = _re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', raw_text)
-                parsed = json.loads(cleaned)
-                if isinstance(parsed, dict) and "results" in parsed:
-                    all_stocks = parsed["results"]
-                elif isinstance(parsed, list):
-                    all_stocks = parsed
-                else:
-                    all_stocks = []
+        return all_stocks or []
 
-                if all_stocks:
-                    # 更新 in-process 快取
-                    _TWSE_CLI_CACHE[cache_key] = {"data": all_stocks, "ts": now}
-                    # 同步更新 Django Cache (若可用)
-                    try:
-                        from django.core.cache import cache as django_cache
-                        django_cache.set(cache_key, all_stocks, _TWSE_CLI_CACHE_TTL_SECONDS)
-                    except Exception:
-                        pass
-            except subprocess.TimeoutExpired:
-                logger.error("twse-cli 呼叫逾時 (>30s)，PE/PB 降級使用歷史計算。")
-                return {}
-            except Exception as e:
-                logger.error(f"twse-cli 呼叫或解析失敗：{e}，PE/PB 降級使用歷史計算。")
-                return {}
+    def _get_twse_cli_info(self) -> dict:
+        """
+        內部方法：透過 twse-cli 或官方 OpenAPI 取得台股當前市場指標 (PE, PB, Dividend Yield)。
+        僅適用於台灣市場股票 (self.market == 'tw')。
+        """
+        if self.market != 'tw':
+            return {}
 
+        all_stocks = self._fetch_tw_metrics_cached(
+            source="twse",
+            cache_key="twse_cli_bwibbu_all",
+            mem_cache=_TWSE_CLI_CACHE,
+            ttl_seconds=_TWSE_CLI_CACHE_TTL_SECONDS,
+        )
         if not all_stocks:
             return {}
 
-        # 從全市場數據中找出目標股票
         target = next(
             (item for item in all_stocks
              if str(item.get("Code", item.get("證券代號", ""))).strip() == self.symbol),
@@ -892,80 +855,26 @@ class FinancialDataLoader:
         if not target:
             return {}
 
-        def safe_float(val) -> Optional[float]:
-            """安全轉換字串為浮點數，無效值（空字串、'-'）回傳 None。"""
-            try:
-                return float(val) if val and str(val).strip() not in ["", "-"] else None
-            except (ValueError, TypeError):
-                return None
-
         return {
-            "pe": safe_float(target.get("PEratio")),
-            "pb": safe_float(target.get("PBratio")),
-            "dividend_yield": safe_float(target.get("DividendYield"))
+            "pe": clean_finite_float(target.get("PEratio")),
+            "pb": clean_finite_float(target.get("PBratio")),
+            "dividend_yield": clean_finite_float(target.get("DividendYield")),
         }
 
     def _get_tpex_cli_info(self) -> dict:
         """
-        內部方法：透過 tpex-cli 取得上櫃股票當前市場指標 (PE, PB, Dividend Yield)。
+        內部方法：透過 tpex-cli 或官方 OpenAPI 取得上櫃股票當前市場指標 (PE, PB, Dividend Yield)。
         僅適用於台灣市場上櫃股票。
         """
         if self.market != 'tw':
             return {}
 
-        cache_key = "tpex_cli_peratio_all"
-        now = time.time()
-
-        all_stocks = None
-        try:
-            from django.core.cache import cache as django_cache
-            all_stocks = django_cache.get(cache_key)
-        except Exception:
-            pass
-
-        if not all_stocks:
-            cached = _TPEX_CLI_CACHE.get(cache_key)
-            if cached and (now - cached.get("ts", 0)) < _TPEX_CLI_CACHE_TTL_SECONDS:
-                all_stocks = cached["data"]
-
-        if not all_stocks:
-            if not Path(_TPEX_CLI_EXE).exists():
-                logger.warning(f"tpex-cli 不存在於路徑：{_TPEX_CLI_EXE}，PE/PB 降級使用歷史計算。")
-                return {}
-
-            cmd = [_TPEX_CLI_EXE, "tpex-mainboard-peratio-analysis", "list",
-                   "--json", "--no-color", "--no-input", "--yes"]
-            try:
-                process = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    timeout=30
-                )
-                raw_text = process.stdout.decode("utf-8", errors="replace")
-                import re as _re
-                cleaned = _re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', raw_text)
-                parsed = json.loads(cleaned)
-                if isinstance(parsed, dict) and "results" in parsed:
-                    all_stocks = parsed["results"]
-                elif isinstance(parsed, list):
-                    all_stocks = parsed
-                else:
-                    all_stocks = []
-
-                if all_stocks:
-                    _TPEX_CLI_CACHE[cache_key] = {"data": all_stocks, "ts": now}
-                    try:
-                        from django.core.cache import cache as django_cache
-                        django_cache.set(cache_key, all_stocks, _TPEX_CLI_CACHE_TTL_SECONDS)
-                    except Exception:
-                        pass
-            except subprocess.TimeoutExpired:
-                logger.error("tpex-cli 呼叫逾時 (>30s)，PE/PB 降級使用歷史計算。")
-                return {}
-            except Exception as e:
-                logger.error(f"tpex-cli 呼叫或解析失敗：{e}，PE/PB 降級使用歷史計算。")
-                return {}
-
+        all_stocks = self._fetch_tw_metrics_cached(
+            source="tpex",
+            cache_key="tpex_cli_peratio_all",
+            mem_cache=_TPEX_CLI_CACHE,
+            ttl_seconds=_TPEX_CLI_CACHE_TTL_SECONDS,
+        )
         if not all_stocks:
             return {}
 
@@ -977,16 +886,10 @@ class FinancialDataLoader:
         if not target:
             return {}
 
-        def safe_float(val) -> Optional[float]:
-            try:
-                return float(val) if val and str(val).strip() not in ["", "-", "N/A"] else None
-            except (ValueError, TypeError):
-                return None
-
         return {
-            "pe": safe_float(target.get("PriceEarningRatio")),
-            "pb": safe_float(target.get("PriceBookRatio")),
-            "dividend_yield": safe_float(target.get("YieldRatio"))
+            "pe": clean_finite_float(target.get("PriceEarningRatio")),
+            "pb": clean_finite_float(target.get("PriceBookRatio")),
+            "dividend_yield": clean_finite_float(target.get("YieldRatio")),
         }
 
     def _get_metrics_from_db(self) -> dict:
@@ -1033,7 +936,7 @@ class FinancialDataLoader:
                 cli_info = self._get_twse_cli_info()
 
         if cli_info and any(v is not None for v in cli_info.values()):
-            # 同步更新回寫至 stock_metrics 資料表
+            # 同步更新回寫至 stock_metrics 資料表 (含 NaN/Inf 清洗與 Deadlock 重試)
             try:
                 upsert_query = text("""
                     INSERT INTO stock_metrics (market, symbol, pe, pb, dividend_yield, updated_at)
@@ -1044,17 +947,22 @@ class FinancialDataLoader:
                         dividend_yield = VALUES(dividend_yield),
                         updated_at = NOW()
                 """)
-                with self.op.engine.begin() as conn:
-                    conn.execute(upsert_query, {
-                        "market": self.market,
-                        "symbol": self.symbol,
-                        "pe": cli_info.get("pe"),
-                        "pb": cli_info.get("pb"),
-                        "dy": cli_info.get("dividend_yield")
-                    })
-                logger.info(f"[Metrics] Auto-synced live CLI metrics for {self.symbol} into stock_metrics DB.")
+                params = {
+                    "market": self.market,
+                    "symbol": self.symbol,
+                    "pe": clean_finite_float(cli_info.get("pe"), round_digits=4),
+                    "pb": clean_finite_float(cli_info.get("pb"), round_digits=4),
+                    "dy": clean_finite_float(cli_info.get("dividend_yield"), round_digits=4),
+                }
+
+                def _upsert_single() -> None:
+                    with self.op.engine.begin() as conn:
+                        conn.execute(upsert_query, params)
+
+                retry_on_deadlock(_upsert_single, max_retries=3, op_name=f"stock_metrics({self.symbol})")
+                logger.info(f"[Metrics] Auto-synced live CLI/API metrics for {self.symbol} into stock_metrics DB.")
             except Exception as e_upsert:
-                logger.warning(f"[Metrics] Failed to auto-upsert CLI metrics into stock_metrics: {e_upsert}")
+                logger.warning(f"[Metrics] Failed to auto-upsert CLI/API metrics into stock_metrics: {e_upsert}")
             return cli_info
 
         return {}

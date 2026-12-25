@@ -10,9 +10,66 @@ import logging
 logger = logging.getLogger(__name__)
 
 import os
+import random
 import time
 from dotenv import load_dotenv
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Callable, TypeVar
+
+T = TypeVar("T")
+
+
+def clean_finite_float(val: Any, round_digits: Optional[int] = None) -> Optional[float]:
+    """將輸入安全轉換為有限浮點數，過濾 None、NaN、Inf 與非數值字串以確保 MySQL 與 JSON 安全。"""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        stripped = val.strip().replace(",", "")
+        if stripped in ("", "-", "N/A", "nan", "NaN", "inf", "-inf", "Infinity", "-Infinity"):
+            return None
+        val = stripped
+    try:
+        num = float(val)
+        if math.isnan(num) or math.isinf(num):
+            return None
+        return round(num, round_digits) if round_digits is not None else num
+    except (ValueError, TypeError):
+        return None
+
+
+def is_mysql_deadlock_error(exc: Exception) -> bool:
+    """判定例外是否為 MySQL Deadlock (1213) 或鎖定逾時 (1205)。"""
+    orig = getattr(exc, "orig", exc)
+    code = None
+    if getattr(orig, "args", None):
+        try:
+            code = int(orig.args[0])
+        except (ValueError, TypeError):
+            code = None
+    if code in (1213, 1205):
+        return True
+    msg = str(exc).lower()
+    return "deadlock found" in msg or "1213" in msg or "lock wait timeout" in msg
+
+
+def retry_on_deadlock(
+    fn: Callable[[], T],
+    max_retries: int = 3,
+    base_delay: float = 0.25,
+    op_name: str = "MySQL 寫入",
+) -> T:
+    """當發生 MySQL Deadlock (1213) 時以指數退避與隨機抖動重新執行交易。"""
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt >= max_retries or not is_mysql_deadlock_error(exc):
+                raise
+            delay = (base_delay * (2 ** attempt)) + random.uniform(0.05, 0.25)
+            logger.warning(
+                f"[Deadlock Retry] {op_name} 遭遇資料庫鎖衝突，第 {attempt + 1}/{max_retries} 次將於 {delay:.2f}s 後重試: {exc}"
+            )
+            time.sleep(delay)
+    raise RuntimeError(f"{op_name} 重試次數耗盡")
 
 # Use consistent .env loading relative to this file
 env_path = os.path.join(os.path.dirname(__file__), '.env')
@@ -449,48 +506,61 @@ class OP_Fun:
         batch_size = self.get_dynamic_batch_size()
         logger.info(f"開始執行自適應批次寫入，目標表：{table_name}，動態批次大小：{batch_size}")
 
-        with self.engine.begin() as conn:
-            # 檢查並自動初始化表
-            check_table = conn.execute(text(f"SHOW TABLES LIKE '{table_name}'")).fetchone()
-            date_col = 'Date' if 'Date' in df.columns else ('日期' if '日期' in df.columns else None)
+        date_col = 'Date' if 'Date' in df.columns else ('日期' if '日期' in df.columns else None)
 
-            if not check_table:
-                logger.info(f"偵測到資料表 {table_name} 不存在，正在執行初始化...")
-                from sqlalchemy import types
-                dtype_dict = {}
-                if 'number' in df.columns:
-                    dtype_dict['number'] = types.VARCHAR(20)
-                if date_col:
-                    dtype_dict[date_col] = types.VARCHAR(20)
-                df.head(0).to_sql(name=table_name, con=self.engine, if_exists='replace', index=False, dtype=dtype_dict)
+        # 先確認/初始化表結構 (獨立交易，避免長時間佔鎖)
+        def _ensure_table() -> None:
+            with self.engine.begin() as conn:
+                check_table = conn.execute(text(f"SHOW TABLES LIKE '{table_name}'")).fetchone()
+                if not check_table:
+                    logger.info(f"偵測到資料表 {table_name} 不存在，正在執行初始化...")
+                    from sqlalchemy import types
+                    dtype_dict = {}
+                    if 'number' in df.columns:
+                        dtype_dict['number'] = types.VARCHAR(20)
+                    if date_col:
+                        dtype_dict[date_col] = types.VARCHAR(20)
+                    df.head(0).to_sql(name=table_name, con=conn, if_exists='replace', index=False, dtype=dtype_dict)
 
-                if date_col and 'number' in df.columns:
-                    index_name = f"idx_{table_name}_unique"
-                    conn.execute(text(f"ALTER TABLE `{table_name}` ADD UNIQUE INDEX `{index_name}` (`{date_col}`, `number`)"))
-                logger.info(f"已成功建立資料表 {table_name} 與唯一索引。")
+                    if date_col and 'number' in df.columns:
+                        index_name = f"idx_{table_name}_unique"
+                        conn.execute(text(f"ALTER TABLE `{table_name}` ADD UNIQUE INDEX `{index_name}` (`{date_col}`, `number`)"))
+                    logger.info(f"已成功建立資料表 {table_name} 與唯一索引。")
 
-            cols = ", ".join([f"`{c}`" for c in df.columns])
-            placeholders = ", ".join(["%s"] * len(df.columns))
-            update_cols = ", ".join([f"`{c}`=VALUES(`{c}`)" for c in df.columns if c not in [date_col, 'number', '日期']])
+        _ensure_table()
 
-            if update_cols:
-                sql = f"INSERT INTO `{table_name}` ({cols}) VALUES ({placeholders}) ON DUPLICATE KEY UPDATE {update_cols}"
-            else:
-                sql = f"INSERT IGNORE INTO `{table_name}` ({cols}) VALUES ({placeholders})"
+        cols = ", ".join([f"`{c}`" for c in df.columns])
+        placeholders = ", ".join(["%s"] * len(df.columns))
+        update_cols = ", ".join([f"`{c}`=VALUES(`{c}`)" for c in df.columns if c not in [date_col, 'number', '日期']])
 
-            data_list = [tuple(x) for x in df.values]
+        if update_cols:
+            sql = f"INSERT INTO `{table_name}` ({cols}) VALUES ({placeholders}) ON DUPLICATE KEY UPDATE {update_cols}"
+        else:
+            sql = f"INSERT IGNORE INTO `{table_name}` ({cols}) VALUES ({placeholders})"
 
-            # 分塊執行寫入
-            total_rows = len(data_list)
-            for i in range(0, total_rows, batch_size):
-                chunk = data_list[i:i + batch_size]
-                try:
+        # 清洗 NaN/Inf 轉為 None，確保資料庫與後續 JSON 序列化安全性
+        df_clean = df.where(pd.notna(df), None)
+        data_list = [
+            tuple(None if (isinstance(v, float) and (math.isnan(v) or math.isinf(v))) else v for v in row)
+            for row in df_clean.values
+        ]
+
+        # 逐分塊獨立交易 + Deadlock (1213) 指數退避重試
+        total_rows = len(data_list)
+        for i in range(0, total_rows, batch_size):
+            chunk = data_list[i:i + batch_size]
+
+            def _write_chunk() -> None:
+                with self.engine.begin() as conn:
                     conn.exec_driver_sql(sql, chunk)
-                except Exception as e:
-                    logger.error(f"批次寫入失敗於區間 {i} 至 {i + len(chunk)}: {e}")
-                    raise e
 
-            logger.info(f"自適應批次寫入完成：{table_name} (共 {total_rows} 筆，分為 {math.ceil(total_rows / batch_size)} 個批次)")
+            try:
+                retry_on_deadlock(_write_chunk, max_retries=3, op_name=f"{table_name}[{i}:{i + len(chunk)}]")
+            except Exception as e:
+                logger.error(f"批次寫入失敗於區間 {i} 至 {i + len(chunk)}: {e}")
+                raise e
+
+        logger.info(f"自適應批次寫入完成：{table_name} (共 {total_rows} 筆，分為 {math.ceil(total_rows / batch_size)} 個批次)")
 
     def upload_investor_bulk(self, df, table_name='stock_investor'):
         """三大法人批量寫入，已重構為呼叫自適應批次寫入"""
@@ -656,6 +726,8 @@ class OP_Fun:
 
         # 資料清洗：過濾掉非有限數值 (NaN, Inf) 以防 MySQL 報錯
         import numpy as np
+        df = df.copy()
+        df['amount'] = pd.to_numeric(df['amount'], errors='coerce')
         df = df[np.isfinite(df['amount'])].copy()
 
         if df.empty:
@@ -667,14 +739,21 @@ class OP_Fun:
             ON DUPLICATE KEY UPDATE amount = VALUES(amount)
         """
         data_list = [tuple(x) for x in df[cols].values]
+        chunk_size = 500
+        for i in range(0, len(data_list), chunk_size):
+            chunk = data_list[i:i + chunk_size]
 
-        with self.engine.begin() as conn:
+            def _write_fin_chunk() -> None:
+                with self.engine.begin() as conn:
+                    conn.exec_driver_sql(sql, chunk)
+
             try:
-                conn.exec_driver_sql(sql, data_list)
-                logger.info(f"{market.upper()} 財報數據批量寫入完成：{len(df)} 筆")
+                retry_on_deadlock(_write_fin_chunk, max_retries=3, op_name=f"{table_name}[{i}:{i + len(chunk)}]")
             except Exception as e:
                 logger.error(f"{market.upper()} 財報數據寫入失敗: {e}")
                 raise e
+
+        logger.info(f"{market.upper()} 財報數據批量寫入完成：{len(df)} 筆")
 
     def upsert_stocks_info(self, df, market='tw'):
         """更新股票基本資訊"""

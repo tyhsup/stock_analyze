@@ -897,12 +897,322 @@ def execute_daily_news_update(remarks: str = None, market_filter: str = "all"):
     return _healing_scheduler.execute_with_healing(_task)
 
 
+def _ensure_django_ready() -> None:
+    """確保 Django ORM 與 AppRegistry 已初始化，供 sec_edgar 等模組調用。"""
+    import django
+    from django.apps import apps
+    if not os.environ.get("DJANGO_SETTINGS_MODULE"):
+        os.environ.setdefault("DJANGO_SETTINGS_MODULE", "demo.settings")
+    if not apps.ready:
+        django.setup()
+
+
+def _parse_fundamental_tickers(remarks: str = None) -> list:
+    """
+    嚴格驗證並解析 remarks 中的股票代號清單，過濾失敗重試殘留之錯誤字串。
+    回傳正規化後的代號清單（空清單代表改採全市場/追蹤清單更新）。
+    """
+    import re
+
+    raw = (remarks or "").strip()
+    if not raw:
+        return []
+
+    if "Error:" in raw or "Heartbeat timeout:" in raw or "系統重啟" in raw:
+        if " | " in raw:
+            raw = raw.split(" | ", 1)[-1].strip()
+        else:
+            return []
+
+    ticker_pattern = re.compile(r'^(?:\d{4,6}[A-Za-z]?(?:\.TW|\.TWO)?|[A-Za-z]{1,6}(?:[.-][A-Za-z]{1,3})?)$')
+    parsed = []
+    for token in raw.replace("，", ",").split(","):
+        cleaned = token.strip().upper()
+        if cleaned and ticker_pattern.match(cleaned):
+            parsed.append(cleaned)
+        elif cleaned:
+            logger.warning(f"[Fundamental] 忽略不合法之代號參數: {cleaned[:40]}")
+    return list(dict.fromkeys(parsed))
+
+
+def _is_tw_fundamental_ticker(ticker: str) -> bool:
+    """依據代號格式判斷是否為台股標的（支援純數字、.TW、.TWO）。"""
+    upper = str(ticker or "").strip().upper()
+    if upper.endswith(".TW") or upper.endswith(".TWO"):
+        return True
+    base = upper.rstrip("LBR") if len(upper) >= 5 and upper[:4].isdigit() else upper
+    return base.isdigit()
+
+
+def _select_stale_fundamental_symbols(engine, market: str, limit: int = 15) -> list:
+    """
+    自本機資料庫挑選出缺失或較久未更新季報的活躍追蹤個股清單（依缺失/舊季優先排序）。
+    """
+    from sqlalchemy import text
+
+    market_norm = (market or "tw").strip().lower()
+    safe_limit = max(1, min(int(limit), 50))
+    symbols = []
+
+    try:
+        with engine.connect() as conn:
+            if market_norm == "tw":
+                rows = conn.execute(
+                    text("""
+                        SELECT c.clean_sym
+                        FROM (
+                            SELECT DISTINCT REPLACE(REPLACE(UPPER(number), '.TWO', ''), '.TW', '') AS clean_sym
+                            FROM stock_cost
+                            WHERE Date >= DATE_SUB((SELECT MAX(Date) FROM stock_cost), INTERVAL 14 DAY)
+                        ) c
+                        LEFT JOIN (
+                            SELECT symbol, MAX(year * 10 + quarter) AS latest_q
+                            FROM financial_raw_tw
+                            GROUP BY symbol
+                        ) f ON c.clean_sym = f.symbol
+                        WHERE c.clean_sym REGEXP '^[1-9][0-9]{3}$'
+                        ORDER BY COALESCE(f.latest_q, 0) ASC, c.clean_sym ASC
+                        LIMIT :lim
+                    """),
+                    {"lim": safe_limit},
+                ).fetchall()
+                symbols = [str(r[0]).strip() for r in rows if r and r[0]]
+            else:
+                rows = conn.execute(
+                    text("""
+                        SELECT c.clean_sym
+                        FROM (
+                            SELECT DISTINCT UPPER(number) AS clean_sym
+                            FROM stock_cost_us
+                            WHERE Date >= DATE_SUB((SELECT MAX(Date) FROM stock_cost_us), INTERVAL 14 DAY)
+                        ) c
+                        LEFT JOIN (
+                            SELECT symbol, MAX(year * 10 + quarter) AS latest_q
+                            FROM financial_raw_us
+                            GROUP BY symbol
+                        ) f ON c.clean_sym = f.symbol
+                        WHERE c.clean_sym REGEXP '^[A-Z]{1,5}([.-][A-Z]{1,2})?$'
+                        ORDER BY COALESCE(f.latest_q, 0) ASC, c.clean_sym ASC
+                        LIMIT :lim
+                    """),
+                    {"lim": safe_limit},
+                ).fetchall()
+                symbols = [str(r[0]).strip().upper() for r in rows if r and r[0]]
+    except Exception as exc:
+        logger.warning(f"[Fundamental] 查詢 {market_norm.upper()} 待更新清單失敗，啟用保底清單: {exc}")
+
+    if not symbols:
+        return ["2330", "2317", "2454", "2382", "2308"] if market_norm == "tw" else ["AAPL", "MSFT", "NVDA", "GOOGL", "AMZN"]
+    return symbols
+
+
+def _update_single_tw_fundamental(symbol: str, sql_op, sync_metric: bool = True) -> dict:
+    """更新單一台股基本面：stock_metrics (PE/PB/殖利率) 與 financial_raw_tw (MOPS 季報)。"""
+    from stock_Django.data_freshness import sync_single_tw_metric, invalidate_chip_caches
+    from valuation.services.financial_data import FinancialDataLoader
+
+    metric_res = {"synced": 0}
+    if sync_metric:
+        metric_res = sync_single_tw_metric(sql_op.engine, symbol)
+
+    loader = FinancialDataLoader(symbol)
+    loader.ensure_data_freshness_sync()
+    invalidate_chip_caches(symbol)
+    return {"symbol": symbol, "metric_synced": metric_res.get("synced", 0)}
+
+
+def _update_single_us_fundamental(symbol: str, sql_op, edgar_svc=None, sync_metric: bool = True) -> dict:
+    """
+    更新單一美股基本面：
+    1. stock_metrics (PE/PB/殖利率 via yfinance)
+    2. financial_raw_us (SEC EDGAR CompanyFacts via FinancialDataLoader)
+    3. SecFinancialXbrl (sec_edgar 模組 EdgarFinancialService)
+    """
+    from stock_Django.data_freshness import sync_single_us_metric, invalidate_chip_caches
+    from valuation.services.financial_data import FinancialDataLoader
+
+    clean_sym = str(symbol or "").strip().upper()
+    loader = FinancialDataLoader(clean_sym)
+    loader.ensure_data_freshness_sync()
+
+    xbrl_count = 0
+    if edgar_svc is not None:
+        try:
+            xbrl_res = edgar_svc.sync_financials_by_ticker(clean_sym)
+            xbrl_count = int(xbrl_res.get("count", 0) or 0)
+            logger.info(f"[Fundamental] {clean_sym} sec_edgar XBRL 同步結果: {xbrl_res.get('status')} ({xbrl_count} 筆)")
+        except Exception as xbrl_err:
+            logger.warning(f"[Fundamental] {clean_sym} sec_edgar XBRL 同步失敗 (不中斷主流程): {xbrl_err}")
+
+    metric_res = {"synced": 0}
+    if sync_metric:
+        metric_res = sync_single_us_metric(sql_op.engine, clean_sym)
+
+    invalidate_chip_caches(clean_sym)
+    return {"symbol": clean_sym, "metric_synced": metric_res.get("synced", 0), "xbrl_count": xbrl_count}
+
+
+def _run_tw_fundamental_batch(tickers: list = None) -> dict:
+    """執行台股基本面更新批次（含單股異常隔離與 MOPS 隨機延遲）。"""
+    import random
+    import time
+    from stock_Django.mySQL_OP import OP_Fun
+    from stock_Django.data_freshness import sync_market_metrics_task
+
+    sql_op = OP_Fun()
+    is_batch_all = not bool(tickers)
+    metrics_synced = 0
+
+    if is_batch_all:
+        metrics_summary = sync_market_metrics_task(sql_op.engine, market="tw")
+        metrics_synced = int(metrics_summary.get("tw_synced", 0) or 0)
+        targets = _select_stale_fundamental_symbols(sql_op.engine, market="tw", limit=10)
+    else:
+        targets = tickers
+
+    succeeded = []
+    failed = []
+    for idx, sym in enumerate(targets):
+        try:
+            item_res = _update_single_tw_fundamental(sym, sql_op, sync_metric=not is_batch_all)
+            metrics_synced += int(item_res.get("metric_synced", 0) or 0)
+            succeeded.append(sym)
+            logger.info(f"[Fundamental-TW] ({idx + 1}/{len(targets)}) {sym} 更新完成")
+        except Exception as exc:
+            failed.append({"symbol": sym, "error": str(exc)})
+            logger.error(f"[Fundamental-TW] ({idx + 1}/{len(targets)}) {sym} 更新失敗 (已隔離): {exc}")
+        if idx < len(targets) - 1:
+            time.sleep(random.uniform(1.5, 3.0))
+
+    if targets and len(failed) == len(targets) and metrics_synced == 0:
+        raise RuntimeError(f"台股基本面更新全數失敗: {failed[:3]}")
+
+    return {
+        "market": "tw",
+        "metrics_synced": metrics_synced,
+        "targets": len(targets),
+        "succeeded": len(succeeded),
+        "failed": len(failed),
+    }
+
+
+def _run_us_fundamental_batch(tickers: list = None) -> dict:
+    """執行美股基本面更新批次（含 yfinance/SEC 限流保護與 sec_edgar XBRL 連動）。"""
+    import random
+    import time
+    from stock_Django.mySQL_OP import OP_Fun
+    from stock_Django.data_freshness import sync_market_metrics_task
+
+    _ensure_django_ready()
+    from sec_edgar.services.edgar_financial_service import EdgarFinancialService
+
+    sql_op = OP_Fun()
+    edgar_svc = EdgarFinancialService()
+    is_batch_all = not bool(tickers)
+    metrics_synced = 0
+
+    if is_batch_all:
+        metrics_summary = sync_market_metrics_task(sql_op.engine, market="us")
+        metrics_synced = int(metrics_summary.get("us_synced", 0) or 0)
+        targets = _select_stale_fundamental_symbols(sql_op.engine, market="us", limit=15)
+    else:
+        targets = tickers
+
+    succeeded = []
+    failed = []
+    for idx, sym in enumerate(targets):
+        try:
+            item_res = _update_single_us_fundamental(sym, sql_op, edgar_svc=edgar_svc, sync_metric=not is_batch_all)
+            metrics_synced += int(item_res.get("metric_synced", 0) or 0)
+            succeeded.append(sym)
+            logger.info(f"[Fundamental-US] ({idx + 1}/{len(targets)}) {sym} 更新完成")
+        except Exception as exc:
+            failed.append({"symbol": sym, "error": str(exc)})
+            logger.error(f"[Fundamental-US] ({idx + 1}/{len(targets)}) {sym} 更新失敗 (已隔離): {exc}")
+        if idx < len(targets) - 1:
+            time.sleep(random.uniform(0.8, 1.8))
+
+    if targets and len(failed) == len(targets) and metrics_synced == 0:
+        raise RuntimeError(f"美股基本面更新全數失敗: {failed[:3]}")
+
+    return {
+        "market": "us",
+        "metrics_synced": metrics_synced,
+        "targets": len(targets),
+        "succeeded": len(succeeded),
+        "failed": len(failed),
+    }
+
+
+def execute_tw_fundamental_update(remarks: str = None):
+    """台股基本面更新執行器（stock_metrics + financial_raw_tw）。"""
+    def _task():
+        tickers = _parse_fundamental_tickers(remarks)
+        tw_tickers = [t for t in tickers if _is_tw_fundamental_ticker(t)] if tickers else []
+        if tickers and not tw_tickers:
+            raise ValueError(f"找不到有效台股代號: {tickers}")
+        res = _run_tw_fundamental_batch(tw_tickers or None)
+        logger.info(f"[Fundamental-TW] 任務完成: {res}")
+        return res
+
+    return _healing_scheduler.execute_with_healing(_task)
+
+
+def execute_us_fundamental_update(remarks: str = None):
+    """美股基本面更新執行器（stock_metrics + financial_raw_us + sec_edgar SecFinancialXbrl）。"""
+    def _task():
+        tickers = _parse_fundamental_tickers(remarks)
+        us_tickers = [t for t in tickers if not _is_tw_fundamental_ticker(t)] if tickers else []
+        if tickers and not us_tickers:
+            raise ValueError(f"找不到有效美股代號: {tickers}")
+        res = _run_us_fundamental_batch(us_tickers or None)
+        logger.info(f"[Fundamental-US] 任務完成: {res}")
+        return res
+
+    return _healing_scheduler.execute_with_healing(_task)
+
+
+def execute_fundamental_update(remarks: str = None):
+    """台美股雙市場基本面更新執行器，依 remarks 自動分流市場或執行全市場更新。"""
+    def _task():
+        tickers = _parse_fundamental_tickers(remarks)
+        results = {}
+        if tickers:
+            tw_tickers = [t for t in tickers if _is_tw_fundamental_ticker(t)]
+            us_tickers = [t for t in tickers if not _is_tw_fundamental_ticker(t)]
+            if tw_tickers:
+                results["tw"] = _run_tw_fundamental_batch(tw_tickers)
+            if us_tickers:
+                results["us"] = _run_us_fundamental_batch(us_tickers)
+        else:
+            errors = []
+            try:
+                results["tw"] = _run_tw_fundamental_batch(None)
+            except Exception as tw_err:
+                errors.append(f"TW: {tw_err}")
+                logger.error(f"[Fundamental] 台股批次更新失敗 (不阻斷美股): {tw_err}")
+            try:
+                results["us"] = _run_us_fundamental_batch(None)
+            except Exception as us_err:
+                errors.append(f"US: {us_err}")
+                logger.error(f"[Fundamental] 美股批次更新失敗: {us_err}")
+            if len(errors) == 2:
+                raise RuntimeError(" | ".join(errors))
+        logger.info(f"[Fundamental] 綜合基本面任務完成: {results}")
+        return results
+
+    return _healing_scheduler.execute_with_healing(_task)
+
+
 # 任務執行器對照表
 EXECUTORS = {
     "tw_stock_cost": execute_tw_stock_cost,
     "us_stock_cost": execute_us_stock_cost,
     "tw_stock_price_only": execute_tw_stock_price_only,
     "us_stock_price_only": execute_us_stock_price_only,
+    "fundamental_update": execute_fundamental_update,
+    "tw_fundamental_update": execute_tw_fundamental_update,
+    "us_fundamental_update": execute_us_fundamental_update,
     "twse_investor": execute_twse_investor,
     "tpex_investor": execute_tpex_investor,
     "us_investor": execute_us_investor,

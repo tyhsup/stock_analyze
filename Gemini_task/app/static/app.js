@@ -89,10 +89,13 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     });
 
-    // 任務手動建立表單提交
+    // 任務手動建立表單提交 (含防重複點擊保護)
+    const btnCreateTask = document.getElementById("btn-create-task");
     if (manualForm) {
         manualForm.addEventListener("submit", async (e) => {
             e.preventDefault();
+            if (btnCreateTask && btnCreateTask.disabled) return;
+            if (btnCreateTask) btnCreateTask.setAttribute("disabled", "true");
             
             const payload = {
                 name: document.getElementById("task-name").value,
@@ -122,6 +125,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 alert("任務建立成功！");
             } catch (err) {
                 alert(err.message);
+            } finally {
+                if (btnCreateTask) btnCreateTask.removeAttribute("disabled");
             }
         });
     }
@@ -161,9 +166,11 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-    // Modal 確認送出事件
+    // Modal 確認送出事件 (含防重複點擊保護)
     if (modalConfirmBtn) {
         modalConfirmBtn.addEventListener("click", async () => {
+            if (modalConfirmBtn.disabled) return;
+            modalConfirmBtn.setAttribute("disabled", "true");
             const payload = {
                 name: modalName.value,
                 task_type: modalTaskType.value,
@@ -191,6 +198,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 alert("已成功由 AI 解析並加入排程任務！");
             } catch (err) {
                 alert(err.message);
+            } finally {
+                modalConfirmBtn.removeAttribute("disabled");
             }
         });
     }
@@ -279,6 +288,9 @@ document.addEventListener("DOMContentLoaded", () => {
             "daily_news_update": "當日新聞與 AI 分析 (全市場)",
             "tw_news_daily": "當日台股新聞與 AI 分析",
             "us_news_daily": "當日美股新聞與 AI 分析",
+            "fundamental_update": "更新股票基本面 (台股＋美股)",
+            "tw_fundamental_update": "更新台股基本面",
+            "us_fundamental_update": "更新美股基本面",
             "tw_stock_cost": "台股股價更新",
             "us_stock_cost": "美股股價更新",
             "tw_stock_price_only": "更新全台灣股價",

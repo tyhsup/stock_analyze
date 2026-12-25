@@ -15,6 +15,7 @@ Including another URLconf
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
 from django.contrib import admin
+from django.http import HttpResponse
 from django.urls import path, include
 from stock_Django.views import (
     home, News_display, refresh_status_api, news_refresh_api, 
@@ -56,4 +57,6 @@ urlpatterns = [
     path('agents/', include('agents.urls')),
     # 容器健康檢查端點 (Liveness & Readiness)
     path('health/', health_check, name='health_check'),
+    # 消除瀏覽器預設請求 /favicon.ico 產生的 404 日誌噪音
+    path('favicon.ico', lambda request: HttpResponse(status=204), name='favicon'),
 ]
