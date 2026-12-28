@@ -1,5 +1,6 @@
 import pandas as pd
 import yfinance as yf
+from .http_security import create_secure_curl_session, create_secure_requests_session, get_tls_ca_bundle, safe_http_get
 from datetime import datetime, timedelta, date
 import time
 import random
@@ -64,20 +65,11 @@ class StockCostManager:
             
         self.sql = mySQL_OP.OP_Fun()
         # 初始化持久化 Session
-        from requests.adapters import HTTPAdapter
-        from urllib3.util import Retry
-        import requests
+        self.http_session = create_secure_requests_session(retries=3, backoff_factor=1.0)
         
-        self.http_session = requests.Session()
-        # 設定備援 Session 的自動重試
-        retries = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
-        self.http_session.mount("https://", HTTPAdapter(max_retries=retries))
-        self.http_session.mount("http://", HTTPAdapter(max_retries=retries))
-        
-        # 專門為 yfinance 建立的 curl_cffi 模擬瀏覽器 Session
+        # 專門為 yfinance 建立的 curl_cffi 模擬瀏覽器 Session（強制啟用 certifi TLS 驗證）
         try:
-            from curl_cffi.requests import Session as CurlSession
-            self.curl_session = CurlSession(impersonate="chrome", verify=False)
+            self.curl_session = create_secure_curl_session(impersonate="chrome")
         except ImportError:
             self.curl_session = None
             logger.warning("curl_cffi 模組未安裝，無法為 yfinance 提供模擬瀏覽器 Session")
@@ -223,7 +215,7 @@ class StockCostManager:
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
                 "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7"
             }
-            resp = self.http_session.get(url, headers=headers, timeout=15)
+            resp = safe_http_get(url, session=self.http_session, headers=headers, timeout=(5, 15))
             resp.raise_for_status()
             
             # 使用 CP950 解碼 (TWSE 網頁常用)
@@ -263,8 +255,8 @@ class StockCostManager:
         """
         logger.info("正在獲取台股清單 (採用 Fast/Local Fallback 模式)...")
         
-        listed_url = 'http://isin.twse.com.tw/isin/C_public.jsp?strMode=2'
-        otc_url = 'http://isin.twse.com.tw/isin/C_public.jsp?strMode=4'
+        listed_url = 'https://isin.twse.com.tw/isin/C_public.jsp?strMode=2'
+        otc_url = 'https://isin.twse.com.tw/isin/C_public.jsp?strMode=4'
         
         # 1. 嘗試快速抓取
         listed_codes = self._scrape_stock_codes_fast(listed_url)
@@ -304,7 +296,7 @@ class StockCostManager:
 
     def fetch_latest_stock_list(self):
         """保持向後相容性，原本只回傳上市代碼"""
-        listed_url = 'http://isin.twse.com.tw/isin/C_public.jsp?strMode=2'
+        listed_url = 'https://isin.twse.com.tw/isin/C_public.jsp?strMode=2'
         return [item[0] for item in self._scrape_stock_codes(listed_url)]
 
     def get_stock_stats(self, table_name: str, ticker: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
@@ -411,8 +403,7 @@ class StockCostManager:
         # 2. 如果 yf 失敗或為空，嘗試 yahooquery (備援)
         try:
             from yahooquery import Ticker
-            # yahooquery 暫時手動傳入 verify=False
-            t = Ticker(tickers, verify=False, session=self.http_session)
+            t = Ticker(tickers, verify=get_tls_ca_bundle(), session=self.http_session)
             
             yq_params = {"interval": '1d'}
             if start: yq_params["start"] = start

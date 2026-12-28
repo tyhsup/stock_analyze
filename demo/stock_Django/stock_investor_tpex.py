@@ -1,5 +1,6 @@
 import pandas as pd
 import requests
+from .http_security import safe_http_get, safe_http_post, redact_error_summary
 import time
 import random
 import logging
@@ -13,8 +14,6 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from bs4 import BeautifulSoup
 import re
-import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -102,7 +101,7 @@ class TPExInvestorManager:
         
         has_investor = False
         try:
-            r = requests.post(investor_url, data=investor_payload, headers=self.headers, timeout=15, verify=False)
+            r = safe_http_post(investor_url, data=investor_payload, headers=self.headers, timeout=(5, 15))
             if r.status_code == 200:
                 data = r.json()
                 if data.get('tables') and data['tables'][0].get('data'):
@@ -216,7 +215,7 @@ class TPExInvestorManager:
         margin_url = f"https://www.tpex.org.tw/www/zh-tw/margin/balance?date={date_str}&response=json"
         has_margin = False
         try:
-            r = requests.get(margin_url, headers=self.headers, timeout=15, verify=False)
+            r = safe_http_get(margin_url, headers=self.headers, timeout=(5, 15))
             if r.status_code == 200:
                 data = r.json()
                 if data.get('tables') and data['tables'][0].get('data'):

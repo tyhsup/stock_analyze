@@ -1,4 +1,5 @@
 import logging
+import math
 import pandas as pd
 from .financial_data import FinancialDataLoader
 from .wacc_calc import WACCCalculator
@@ -216,12 +217,29 @@ class ValuationService:
             
             rel_results = rel_valuator.calculate_implied_fair_value(
                 target_pe=hist_multiples['pe'], 
-                target_ev_ebitda=target_ev_ebitda
+                target_ev_ebitda=target_ev_ebitda,
+                target_pb=hist_multiples.get('pb'),
             )
             
             pe_price = rel_results.get('pe_approach', {}).get('implied_price', current_price)
             ev_ebitda_price = rel_results.get('ev_ebitda_approach', {}).get('implied_price', current_price)
+            pb_price_raw = rel_results.get('pb_approach', {}).get('implied_price')
+            pb_price = (
+                round(max(float(pb_price_raw), 0.0), 2)
+                if (pb_price_raw is not None and math.isfinite(float(pb_price_raw)))
+                else None
+            )
             implied_price_market = (pe_price + ev_ebitda_price) / 2
+
+            eps_ttm = float(start_data.get('net_income', 0.0) or 0.0) / max(float(start_data.get('shares_outstanding', 1) or 1), 1.0)
+            bvps_val = float(start_data.get('bvps', 0.0) or 0.0)
+            if bvps_val <= 0 and start_data.get('equity'):
+                bvps_val = float(start_data['equity']) / max(float(start_data.get('shares_outstanding', 1) or 1), 1.0)
+            graham_value = (
+                round(math.sqrt(22.5 * eps_ttm * bvps_val), 2)
+                if (eps_ttm > 0 and bvps_val > 0)
+                else None
+            )
             
             # --- 8. 情緒溢價 (Sentiment Premium) ---
             sentiment_premium = 1.0
@@ -339,6 +357,7 @@ class ValuationService:
                 "symbol": ticker_symbol,
                 "current_price": round(current_price, 2),
                 "fair_value": round(fair_value, 2),
+                "graham_value": graham_value,
                 "upside": float(upside),
                 "currency": currency,
                 "is_flagged": is_wacc_flagged,
@@ -379,10 +398,12 @@ class ValuationService:
                 "market_approach": {
                     "implied_price_avg": round(max(implied_price_market, 0), 2),
                     "pe_price": round(max(pe_price, 0), 2),
+                    "pb_price": pb_price,
                     "ev_ebitda_price": round(max(ev_ebitda_price, 0), 2),
                     "multiples_used": {
                         "pe": round(hist_multiples['pe'], 1),
-                        "ev_ebitda": round(hist_multiples['ev_ebitda'], 1)
+                        "ev_ebitda": round(hist_multiples['ev_ebitda'], 1),
+                        "pb": round(hist_multiples['pb'], 2) if hist_multiples.get('pb') is not None else None,
                     }
                 },
                 "twse_valuation": twse_valuation,

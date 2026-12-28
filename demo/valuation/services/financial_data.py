@@ -81,8 +81,8 @@ class FinancialDataLoader:
             self.full_symbol = temp_symbol
         
         # curl_cffi session for yfinance 1.2.0+ (requests.Session no longer supported)
-        from curl_cffi.requests import Session as CurlSession
-        self.yf_session = CurlSession(verify=False)
+        from stock_Django.http_security import create_secure_curl_session
+        self.yf_session = create_secure_curl_session()
         # requests session 保留給一般 HTTP 請求使用
         self.session = requests.Session()
         self.session.headers.update({
@@ -483,6 +483,7 @@ class FinancialDataLoader:
                 'minority_interest': ["非控制權益", "少數股權", "Minority Interest", "非控制權益（淨利）"],
                 'pension_deficit': ["淨確定福利負債-非流動", "淨確定福利負債", "應計退休金負債", "Defined Benefit Obligation"],
                 'share_capital': ["Common Stock", "Common Stock Equity", "股本", "普通股股本", "歸屬於母公司業主之權益總計", "權益總計"],
+                'equity': ["歸屬於母公司業主之權益合計", "權益總額", "歸屬於母公司業主之權益總計", "權益總計", "股東權益合計", "股東權益總計", "Stockholders Equity", "Total Stockholder Equity", "Common Stock Equity"],
                 'retained_earnings': ["Retained Earnings", "保留盈餘", "累積盈餘"],
                 'da': ["Reconciled Depreciation", "Depreciation And Amortization", "Depreciation Amortization Depletion", "折舊及攤銷", "折舊及攤銷費用", "折舊費用", "攤銷費用", "折舊", "攤銷", "折舊及攤銷合計", "折舊及攤銷金額", "折舊、折耗及攤銷"],
                 'capex': ["Capital Expenditure", "Capital Expenditures", "取得不動產、廠房及設備", "取得不動產、廠房及設備（不含租賃資產）", "取得資產及設備", "取得不動產、廠房及設備之支出"]
@@ -505,6 +506,7 @@ class FinancialDataLoader:
                 'minority_interest': ["MinorityInterest", "MinorityInterestInConsolidatedEntities", "NoncontrollingInterestInConsolidatedEntity"],
                 'pension_deficit': ["PensionAndOtherPostretirementDefinedBenefitPlansCurrentLiabilities", "PensionAndOtherPostretirementDefinedBenefitPlansNoncurrentLiabilities", "PensionObligations"],
                 'share_capital': ["StockholdersEquity", "CommonStockValue", "AdditionalPaidInCapital", "CommonStockIncludingAdditionalPaidInCapital", "CommonStocksIncludingAdditionalPaidInCapital"], 
+                'equity': ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", "StockholdersEquityAttributableToParent", "CommonStockholdersEquity", "TotalStockholderEquity", "Total Stockholder Equity"],
                 'retained_earnings': ["RetainedEarningsAccumulatedDeficit", "RetainedEarnings"],
                 'da': ["DepreciationAndAmortization", "DepreciationDepletionAndAmortization", "Depreciation", "AmortizationOfIntangibleAssets", "DepreciationAmortizationAndAccretionNet"],
                 'capex': ["CapitalExpenditure", "CapitalExpenditures", "PaymentsToAcquirePropertyPlantAndEquipment", "AcquisitionOfProductiveAssets"]
@@ -567,6 +569,8 @@ class FinancialDataLoader:
                 'minority_interest': get_v_bs(last_bs, m.get('minority_interest', []), 'minority_interest'),
                 'pension_deficit': get_v_bs(last_bs, m.get('pension_deficit', []), 'pension_deficit'),
                 'share_capital': get_v_bs(last_bs, m.get('share_capital', []), 'share_capital'),
+                'equity': get_v_bs(last_bs, m.get('equity', []), 'equity'),
+                'bvps': (get_v_bs(last_bs, m.get('equity', []), 'equity') / basic_shares) if basic_shares > 0 else 0.0,
                 'retained_earnings': get_v_bs(last_bs, m.get('retained_earnings', []), 'retained_earnings'),
                 'shares_outstanding': basic_shares,
                 'diluted_shares': diluted_shares,
@@ -908,6 +912,8 @@ class FinancialDataLoader:
                     pe_val = float(row[0]) if row[0] is not None else None
                     pb_val = float(row[1]) if row[1] is not None else None
                     dy_val = float(row[2]) if row[2] is not None else None
+                    from stock_Django.http_security import normalize_dividend_yield_pct
+                    dy_val = normalize_dividend_yield_pct(dividend_yield=dy_val, yf_major_version=1) if dy_val is not None else None
                     updated_at = row[3] if len(row) > 3 else None
 
                     is_stale = False
@@ -1011,11 +1017,26 @@ class FinancialDataLoader:
         current_ev_ebitda = ev / ebitda if ebitda > 0 else 10
         avg_ev_ebitda = max(min(current_ev_ebitda, 20), 8)
 
+        # 6. 計算 P/B 倍數 (優先採用 DB 官方指標，次採用本地 BVPS 推算)
+        bvps = float(start_data.get('bvps', 0.0) or 0.0)
+        if bvps <= 0 and start_data.get('equity', 0.0) and start_data.get('shares_outstanding', 0):
+            bvps = float(start_data['equity']) / max(float(start_data['shares_outstanding']), 1.0)
+        current_pb = (current_price / bvps) if (bvps > 0 and current_price > 0) else None
+        pb_val = db_metrics.get('pb')
+        if pb_val is not None and 0.2 <= float(pb_val) <= 60.0:
+            avg_pb = max(min(float(pb_val), 30.0), 0.3)
+        elif current_pb is not None and 0.2 <= float(current_pb) <= 60.0:
+            avg_pb = max(min(float(current_pb), 30.0), 0.3)
+        else:
+            avg_pb = None
+
         return {
             'pe': avg_pe,
             'ev_ebitda': avg_ev_ebitda,
+            'pb': avg_pb,
             'current_pe': current_pe,
             'current_ev_ebitda': current_ev_ebitda,
+            'current_pb': current_pb,
             # 回傳儲存的數據以供外部前端使用
             'twse_pe': db_metrics.get('pe'),
             'twse_pb': db_metrics.get('pb'),

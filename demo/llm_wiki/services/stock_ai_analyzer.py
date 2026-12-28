@@ -10,6 +10,7 @@ import logging
 import os
 from typing import Any, Dict, List
 
+from stock_Django.http_security import json_safe_value, normalize_prompt_text
 from .stock_resolver import sanitize_user_query
 from .usage_tracker import check_quota
 
@@ -37,8 +38,18 @@ def _build_compact_context(bundle: Dict[str, Any]) -> Dict[str, Any]:
     financials = dict(bundle.get("financials") or {})
     if "quarterly_raw" in financials and isinstance(financials["quarterly_raw"], list):
         financials["quarterly_raw"] = financials["quarterly_raw"][:4]
+    if isinstance(financials.get("metrics"), dict):
+        m = dict(financials["metrics"])
+        for txt_k in ("data_status", "data_source", "data_period"):
+            if txt_k in m and m[txt_k] is not None:
+                m[txt_k] = normalize_prompt_text(m[txt_k], max_chars=160)
+        financials["metrics"] = m
 
-    return {
+    valuation = dict(bundle.get("valuation") or {})
+    if valuation.get("flag_reason"):
+        valuation["flag_reason"] = normalize_prompt_text(valuation["flag_reason"], max_chars=200)
+
+    return json_safe_value({
         "target": bundle.get("target") or {},
         "freshness": {
             "price_last_date": (bundle.get("freshness") or {}).get("price_last_date"),
@@ -48,9 +59,9 @@ def _build_compact_context(bundle: Dict[str, Any]) -> Dict[str, Any]:
         "news": news,
         "financials": financials,
         "chips": bundle.get("chips") or {},
-        "valuation": bundle.get("valuation") or {},
+        "valuation": valuation,
         "macro": bundle.get("macro") or {},
-    }
+    }, round_digits=4)
 
 
 def generate_stock_analysis(
@@ -69,7 +80,7 @@ def generate_stock_analysis(
 
     quota_state = check_quota("reasoning")
     compact_data = _build_compact_context(bundle)
-    data_json_str = json.dumps(compact_data, ensure_ascii=False)
+    data_json_str = json.dumps(json_safe_value(compact_data), ensure_ascii=False, allow_nan=False)
 
     system_instruction = (
         "你是一位具備機構級賣方研究水準的金融分析總監。請嚴格根據以下提供的即時/資料庫數據進行客觀、結構化分析。\n"
@@ -89,9 +100,10 @@ def generate_stock_analysis(
         "}"
     )
 
+    safe_tasks = [normalize_prompt_text(t, max_chars=40) for t in (tasks or [])]
     prompt = (
         f"{system_instruction}\n\n"
-        f"<requested_tasks>{json.dumps(tasks, ensure_ascii=False)}</requested_tasks>\n"
+        f"<requested_tasks>{json.dumps(safe_tasks, ensure_ascii=False, allow_nan=False)}</requested_tasks>\n"
         f"<user_question>{safe_query}</user_question>\n"
         f"<market_data_json>\n{data_json_str}\n</market_data_json>"
     )

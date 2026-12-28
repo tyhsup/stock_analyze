@@ -1057,17 +1057,26 @@ def _run_tw_fundamental_batch(tickers: list = None) -> dict:
     import random
     import time
     from stock_Django.mySQL_OP import OP_Fun
-    from stock_Django.data_freshness import sync_market_metrics_task
+    from stock_Django.data_freshness import sync_market_metrics_task, sync_tw_monthly_revenue_task
 
     sql_op = OP_Fun()
     is_batch_all = not bool(tickers)
     metrics_synced = 0
+    monthly_rev_summary = {}
 
     if is_batch_all:
         metrics_summary = sync_market_metrics_task(sql_op.engine, market="tw")
         metrics_synced = int(metrics_summary.get("tw_synced", 0) or 0)
+        try:
+            monthly_rev_summary = sync_tw_monthly_revenue_task(sql_op.engine, force=True)
+        except Exception as rev_exc:
+            logger.warning(f"台股月營收排程同步失敗 (不中斷個股財報批次): {rev_exc}")
         targets = _select_stale_fundamental_symbols(sql_op.engine, market="tw", limit=10)
     else:
+        try:
+            monthly_rev_summary = sync_tw_monthly_revenue_task(sql_op.engine, force=False)
+        except Exception as rev_exc:
+            logger.warning(f"台股月營收增量同步失敗: {rev_exc}")
         targets = tickers
 
     succeeded = []

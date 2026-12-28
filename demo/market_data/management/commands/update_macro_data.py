@@ -1,15 +1,12 @@
 import requests
-import urllib3
 import pandas as pd
+from stock_Django.http_security import safe_http_get
 import json
 import re
 import sys
 from datetime import datetime
 from django.core.management.base import BaseCommand
 from market_data.models import MacroUS, MacroTW
-
-# 禁用不安全請求警告 (因應央行 API SSL 憑證問題)
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 class Command(BaseCommand):
     help = 'Fetch and update macroeconomic data for US (FRED) and Taiwan (Central Bank)'
@@ -415,7 +412,7 @@ class Command(BaseCommand):
         # A. 抓取 M1B & M2 年增率 (EF15M01)
         m1b_m2_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EF15M01'
         try:
-            r = requests.get(m1b_m2_url, verify=False, timeout=30)
+            r = safe_http_get(m1b_m2_url, timeout=(5, 30))
             r.encoding = 'utf-8'
             m_data = r.json()
             datasets = m_data.get('data', {}).get('dataSets', [])
@@ -456,7 +453,7 @@ class Command(BaseCommand):
         # B. 抓取 台灣 CPI 年增率, 股價指數, 外匯存底 (EF07M01)
         cpi_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EF07M01'
         try:
-            r = requests.get(cpi_url, verify=False, timeout=30)
+            r = safe_http_get(cpi_url, timeout=(5, 30))
             r.encoding = 'utf-8'
             c_data = r.json()
             c_datasets = c_data.get('data', {}).get('dataSets', [])
@@ -508,7 +505,7 @@ class Command(BaseCommand):
         # C. 抓取 準備貨幣 (EF11M01)
         reserve_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EF11M01'
         try:
-            r = requests.get(reserve_url, verify=False, timeout=30)
+            r = safe_http_get(reserve_url, timeout=(5, 30))
             r.encoding = 'utf-8'
             res_data = r.json()
             res_datasets = res_data.get('data', {}).get('dataSets', [])
@@ -540,7 +537,7 @@ class Command(BaseCommand):
         # D. 抓取 新台幣匯率 (BP01M01)
         fx_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=BP01M01'
         try:
-            r = requests.get(fx_url, verify=False, timeout=30)
+            r = safe_http_get(fx_url, timeout=(5, 30))
             r.encoding = 'utf-8'
             fx_data = r.json()
             fx_datasets = fx_data.get('data', {}).get('dataSets', [])
@@ -572,7 +569,7 @@ class Command(BaseCommand):
         # E. 抓取 放款與投資量年增率 (EF10M01)
         loan_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EF10M01'
         try:
-            r = requests.get(loan_url, verify=False, timeout=30)
+            r = safe_http_get(loan_url, timeout=(5, 30))
             r.encoding = 'utf-8'
             loan_data = r.json()
             loan_datasets = loan_data.get('data', {}).get('dataSets', [])
@@ -604,7 +601,7 @@ class Command(BaseCommand):
         # F. 抓取 重貼現率 (EG2AM01)
         discount_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EG2AM01'
         try:
-            r = requests.get(discount_url, verify=False, timeout=30)
+            r = safe_http_get(discount_url, timeout=(5, 30))
             r.encoding = 'utf-8'
             disc_data = r.json()
             disc_datasets = disc_data.get('data', {}).get('dataSets', [])
@@ -630,7 +627,7 @@ class Command(BaseCommand):
         # G. 抓取 隔夜拆款利率 (EG37M01)
         overnight_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EG37M01'
         try:
-            r = requests.get(overnight_url, verify=False, timeout=30)
+            r = safe_http_get(overnight_url, timeout=(5, 30))
             r.encoding = 'utf-8'
             over_data = r.json()
             over_datasets = over_data.get('data', {}).get('dataSets', [])
@@ -661,7 +658,7 @@ class Command(BaseCommand):
             headers = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
             }
-            r = requests.get('https://www.stat.gov.tw/', headers=headers, verify=False, timeout=15)
+            r = safe_http_get('https://www.stat.gov.tw/', headers=headers, timeout=(5, 15))
             html = r.content.decode('utf-8', errors='ignore')
             
             # 用 Regex 匹配失業率 (例如失業率為3.27%)

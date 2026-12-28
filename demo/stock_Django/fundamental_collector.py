@@ -2,8 +2,9 @@
 import math
 import logging
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy import text
+from .http_security import normalize_dividend_yield_pct, normalize_prompt_text, redact_error_summary, validate_ticker_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +95,8 @@ class FundamentalDataCollector:
                 cls._collect_us_fundamentals(result, valuation_symbol, latest_price, engine)
 
         except Exception as e:
-            logger.error(f"FundamentalDataCollector 蒐集 {valuation_symbol} 異常: {e}", exc_info=True)
-            result["data_status"] = f"資料提取異常 (已觸發防禦預設值): {str(e)[:50]}"
+            logger.error("FundamentalDataCollector 蒐集 %s 異常: %s", valuation_symbol, redact_error_summary(e))
+            result["data_status"] = f"資料提取異常 (已觸發防禦預設值): {redact_error_summary(e, max_chars=80)}"
 
         return result
 
@@ -265,31 +266,93 @@ class FundamentalDataCollector:
             if pe_val != "N/A" and growth_val != "N/A" and isinstance(growth_val, (int, float)) and growth_val > 0:
                 result["peg_ratio"] = cls._clean_num(float(pe_val) / float(growth_val))
 
-            # 查詢月營收最新動能 (MoM / YoY)
+            # 查詢月營收最新動能 (MoM / YoY)；若尚未建立或查無資料，觸發冷卻受控之即時同步
             try:
-                with engine.connect() as conn:
-                    rev_row = conn.execute(
-                        text("""
-                            SELECT revenue_mom, revenue_yoy FROM stock_monthly_revenue 
-                            WHERE symbol = :sym ORDER BY date DESC LIMIT 1
-                        """),
-                        {"sym": clean_sym}
-                    ).fetchone()
-                    if rev_row:
-                        if rev_row[0] is not None:
-                            result["revenue_mom"] = cls._clean_num(rev_row[0])
-                        if rev_row[1] is not None:
-                            result["revenue_yoy"] = cls._clean_num(rev_row[1])
-            except Exception:
-                pass
+                rev_row = None
+                try:
+                    with engine.connect() as conn:
+                        rev_row = conn.execute(
+                            text("""
+                                SELECT revenue_mom, revenue_yoy FROM stock_monthly_revenue
+                                WHERE symbol = :sym ORDER BY date DESC LIMIT 1
+                            """),
+                            {"sym": clean_sym}
+                        ).fetchone()
+                except Exception as rev_query_exc:
+                    logger.warning("[Fundamentals] 初次查詢台股月營收失敗 (%s): %s", clean_sym, redact_error_summary(rev_query_exc))
+
+                if not rev_row:
+                    from .data_freshness import sync_tw_monthly_revenue_task
+                    sync_tw_monthly_revenue_task(engine, symbol=clean_sym, force=False)
+                    with engine.connect() as conn:
+                        rev_row = conn.execute(
+                            text("""
+                                SELECT revenue_mom, revenue_yoy FROM stock_monthly_revenue
+                                WHERE symbol = :sym ORDER BY date DESC LIMIT 1
+                            """),
+                            {"sym": clean_sym}
+                        ).fetchone()
+
+                if rev_row:
+                    if rev_row[0] is not None:
+                        result["revenue_mom"] = cls._clean_num(rev_row[0])
+                    if rev_row[1] is not None:
+                        result["revenue_yoy"] = cls._clean_num(rev_row[1])
+            except Exception as rev_exc:
+                logger.warning("[Fundamentals] 查詢或同步台股月營收失敗 (%s): %s", clean_sym, redact_error_summary(rev_exc))
 
         except Exception as e_proc:
             logger.warning(f"處理台股 {clean_sym} 財務比率異常: {e_proc}")
 
     @classmethod
     def _collect_us_fundamentals(cls, result: dict, valuation_symbol: str, latest_price: float, engine):
-        """美股財務指標蒐集邏輯 (SEC EDGAR / Macrotrends + financial_raw_us)"""
+        """美股財務指標蒐集邏輯 (SEC EDGAR / Macrotrends + financial_raw_us + stock_metrics 殖利率補齊)"""
         try:
+            # 1. 優先讀取 stock_metrics 並於缺失、陳舊 (>24h) 或殖利率異常 (>30%) 時觸發單股同步
+            try:
+                clean_us = validate_ticker_symbol(valuation_symbol)
+                metric_row = None
+                with engine.connect() as conn:
+                    metric_row = conn.execute(
+                        text("SELECT pe, pb, dividend_yield, updated_at FROM stock_metrics WHERE symbol = :sym LIMIT 1"),
+                        {"sym": clean_us}
+                    ).fetchone()
+
+                needs_sync = metric_row is None
+                norm_dy = None
+                if metric_row is not None:
+                    raw_dy = metric_row[2]
+                    norm_dy = normalize_dividend_yield_pct(dividend_yield=raw_dy, yf_major_version=1) if raw_dy is not None else None
+                    updated_at = metric_row[3]
+                    is_stale = (updated_at is None) or (isinstance(updated_at, datetime) and (datetime.now() - updated_at) > timedelta(hours=24))
+                    if is_stale or (raw_dy is None) or (raw_dy is not None and norm_dy is None):
+                        needs_sync = True
+
+                if needs_sync:
+                    from .data_freshness import sync_single_us_metric
+                    sync_res = sync_single_us_metric(engine, clean_us)
+                    synced_m = (sync_res or {}).get("metrics") or {}
+                    if synced_m:
+                        if synced_m.get("pe") is not None and result.get("pe") in (None, "N/A"):
+                            result["pe"] = cls._clean_num(synced_m.get("pe"))
+                        if synced_m.get("pb") is not None and result.get("pb") in (None, "N/A"):
+                            result["pb"] = cls._clean_num(synced_m.get("pb"))
+                        synced_dy = normalize_dividend_yield_pct(dividend_yield=synced_m.get("dy"), yf_major_version=1)
+                        if synced_dy is not None:
+                            result["dividend_yield"] = cls._clean_num(synced_dy)
+                elif metric_row is not None:
+                    if metric_row[0] is not None and result.get("pe") in (None, "N/A"):
+                        result["pe"] = cls._clean_num(metric_row[0])
+                    if metric_row[1] is not None and result.get("pb") in (None, "N/A"):
+                        result["pb"] = cls._clean_num(metric_row[1])
+                    if norm_dy is not None:
+                        result["dividend_yield"] = cls._clean_num(norm_dy)
+            except Exception as us_m_exc:
+                logger.warning("[Fundamentals] 查詢或同步美股 stock_metrics 失敗 (%s): %s", valuation_symbol, redact_error_summary(us_m_exc))
+
+            # 美股依 SEC 制度不公告月營收，明確維持 N/A，並由 revenue_growth 提供季／年動能
+            result["revenue_mom"] = "N/A"
+
             df_fin_us = pd.read_sql(
                 "SELECT * FROM financial_raw_us WHERE symbol = %(sym)s ORDER BY year DESC, quarter DESC",
                 engine,

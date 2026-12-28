@@ -15,9 +15,19 @@ import random
 import threading
 import pandas as pd
 from datetime import datetime, date, timedelta
+import re
 from sqlalchemy import text
 import time
 from typing import Optional
+import yfinance as yf
+
+from stock_Django.http_security import (
+    create_secure_curl_session,
+    normalize_dividend_yield_pct,
+    redact_error_summary,
+    safe_http_get,
+    validate_ticker_symbol,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -705,6 +715,243 @@ def _resolve_cli_executable(folder_name: str, win_exe: str, unix_exe: str) -> st
     return ""
 
 
+def ensure_monthly_revenue_table(engine) -> None:
+    """確保 stock_monthly_revenue 資料表存在（對齊 DECIMAL(18, 4) 與 UNIQUE (symbol, date) 規範）。"""
+    ddl = """
+    CREATE TABLE IF NOT EXISTS stock_monthly_revenue (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        symbol VARCHAR(20) NOT NULL,
+        market VARCHAR(10) NOT NULL DEFAULT 'tw',
+        date DATE NOT NULL,
+        revenue DECIMAL(18, 4) NULL,
+        revenue_mom DECIMAL(18, 4) NULL,
+        revenue_yoy DECIMAL(18, 4) NULL,
+        cumulative_revenue DECIMAL(18, 4) NULL,
+        cumulative_yoy DECIMAL(18, 4) NULL,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY uk_symbol_date (symbol, date),
+        KEY idx_date (date)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+    """
+    with engine.begin() as conn:
+        conn.execute(text(ddl))
+
+
+def _parse_roc_year_month(roc_ym) -> Optional[date]:
+    """將民國年月（如 '11511' 或 '115/11'）解析為西曆該月第一天 date(YYYY, MM, 1)。"""
+    raw = str(roc_ym or "").strip()
+    if not raw:
+        return None
+    if "/" in raw:
+        parts = [p.strip() for p in raw.split("/", 1)]
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            return None
+        roc_year, month = int(parts[0]), int(parts[1])
+    else:
+        digits = re.sub(r"\D", "", raw)
+        if len(digits) < 4:
+            return None
+        roc_year, month = int(digits[:-2]), int(digits[-2:])
+    if not (1 <= roc_year <= 250 and 1 <= month <= 12):
+        return None
+    return date(roc_year + 1911, month, 1)
+
+
+def _clean_comma_float(val, round_digits: int = 4) -> Optional[float]:
+    """清除千分位逗號並透過 clean_finite_float 解析有限浮點數。"""
+    from stock_Django.mySQL_OP import clean_finite_float
+
+    if val is None:
+        return None
+    cleaned = str(val).replace(",", "").strip()
+    if cleaned in ("", "-", "--", "N/A", "nan", "None"):
+        return None
+    return clean_finite_float(cleaned, round_digits=round_digits)
+
+
+def fetch_tw_monthly_revenue_all(source: str = "twse") -> list[dict]:
+    """
+    透過已驗證 TLS 與 SSRF 白名單之 HTTPS 連線抓取 TWSE/TPEx 全市場月營收。
+
+    回傳：
+        標準化後之月營收紀錄列表，包含 symbol、market、date、revenue（千元）、
+        revenue_mom、revenue_yoy、cumulative_revenue、cumulative_yoy。
+    """
+    from stock_Django.mySQL_OP import clean_finite_float
+
+    source_norm = (source or "twse").strip().lower()
+    if source_norm == "tpex":
+        openapi_url = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"
+    else:
+        openapi_url = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; StockAIG/1.0)",
+        "Accept": "application/json",
+    }
+    try:
+        resp = safe_http_get(openapi_url, headers=headers, timeout=(5, 25))
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception as exc:
+        logger.warning("[MonthlyRev] 抓取 %s 月營收 OpenAPI 失敗：%s", source_norm, redact_error_summary(exc))
+        return []
+
+    if not isinstance(payload, list):
+        return []
+
+    rows: list[dict] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        raw_sym = str(item.get("公司代號") or "").strip().split(".")[0]
+        if not raw_sym:
+            continue
+        try:
+            sym = validate_ticker_symbol(raw_sym)
+        except ValueError:
+            continue
+        rev_date = _parse_roc_year_month(item.get("資料年月"))
+        if rev_date is None:
+            continue
+
+        rev = _clean_comma_float(item.get("營業收入-當月營收"), round_digits=4)
+        prev_m = _clean_comma_float(item.get("營業收入-上月營收"), round_digits=4)
+        prev_y = _clean_comma_float(item.get("營業收入-去年當月營收"), round_digits=4)
+        mom = _clean_comma_float(item.get("營業收入-上月比較增減(%)"), round_digits=4)
+        yoy = _clean_comma_float(item.get("營業收入-去年同月增減(%)"), round_digits=4)
+        if mom is None and rev is not None and prev_m is not None and prev_m > 0:
+            mom = clean_finite_float(((rev - prev_m) / prev_m) * 100.0, round_digits=4)
+        if yoy is None and rev is not None and prev_y is not None and prev_y > 0:
+            yoy = clean_finite_float(((rev - prev_y) / prev_y) * 100.0, round_digits=4)
+
+        cum_rev = _clean_comma_float(item.get("累計營業收入-當月累計營收"), round_digits=4)
+        cum_yoy = _clean_comma_float(item.get("累計營業收入-前期比較增減(%)"), round_digits=4)
+
+        rows.append({
+            "symbol": sym,
+            "market": "tw",
+            "rev_date": rev_date,
+            "revenue": rev,
+            "revenue_mom": mom,
+            "revenue_yoy": yoy,
+            "cumulative_revenue": cum_rev,
+            "cumulative_yoy": cum_yoy,
+        })
+    return rows
+
+
+def upsert_monthly_revenue_rows(engine, rows: list[dict]) -> int:
+    """批次寫入／更新 stock_monthly_revenue（使用參數化 SQL 與 ON DUPLICATE KEY UPDATE）。"""
+    if not rows:
+        return 0
+    from stock_Django.mySQL_OP import clean_finite_float, retry_on_deadlock
+
+    ensure_monthly_revenue_table(engine)
+    sql = text("""
+        INSERT INTO stock_monthly_revenue
+            (symbol, market, date, revenue, revenue_mom, revenue_yoy, cumulative_revenue, cumulative_yoy, updated_at)
+        VALUES
+            (:symbol, :market, :rev_date, :revenue, :revenue_mom, :revenue_yoy, :cumulative_revenue, :cumulative_yoy, NOW())
+        ON DUPLICATE KEY UPDATE
+            revenue = COALESCE(VALUES(revenue), revenue),
+            revenue_mom = COALESCE(VALUES(revenue_mom), revenue_mom),
+            revenue_yoy = COALESCE(VALUES(revenue_yoy), revenue_yoy),
+            cumulative_revenue = COALESCE(VALUES(cumulative_revenue), cumulative_revenue),
+            cumulative_yoy = COALESCE(VALUES(cumulative_yoy), cumulative_yoy),
+            updated_at = NOW()
+    """)
+
+    params_list = []
+    for item in rows:
+        try:
+            sym = validate_ticker_symbol(item.get("symbol"))
+        except ValueError:
+            continue
+        rev_date = item.get("rev_date")
+        if not rev_date:
+            continue
+        params_list.append({
+            "symbol": sym,
+            "market": "tw",
+            "rev_date": rev_date,
+            "revenue": clean_finite_float(item.get("revenue"), round_digits=4),
+            "revenue_mom": clean_finite_float(item.get("revenue_mom"), round_digits=4),
+            "revenue_yoy": clean_finite_float(item.get("revenue_yoy"), round_digits=4),
+            "cumulative_revenue": clean_finite_float(item.get("cumulative_revenue"), round_digits=4),
+            "cumulative_yoy": clean_finite_float(item.get("cumulative_yoy"), round_digits=4),
+        })
+
+    if not params_list:
+        return 0
+
+    def _exec_batch() -> int:
+        total = 0
+        chunk_size = 500
+        with engine.begin() as conn:
+            for idx in range(0, len(params_list), chunk_size):
+                batch = params_list[idx:idx + chunk_size]
+                conn.execute(sql, batch)
+                total += len(batch)
+        return total
+
+    return retry_on_deadlock(_exec_batch, max_retries=3, op_name="stock_monthly_revenue 批次寫入")
+
+
+_MONTHLY_REV_COOLDOWN_UNTIL: float = 0.0
+_MONTHLY_REV_COOLDOWN_LOCK = threading.Lock()
+
+
+def sync_tw_monthly_revenue_task(engine, symbol: Optional[str] = None, force: bool = False) -> dict:
+    """
+    同步全市場上市＋上櫃月營收至 stock_monthly_revenue（具 Redis/記憶體冷卻防重複請求）。
+
+    回傳：
+        {"twse": int, "tpex": int, "skipped": bool}
+    """
+    global _MONTHLY_REV_COOLDOWN_UNTIL
+
+    ensure_monthly_revenue_table(engine)
+    redis_client = _get_redis_client()
+    cooldown_key = "stock_monthly_revenue:tw_sync_cooldown"
+    now_ts = time.time()
+
+    if not force:
+        if redis_client is not None:
+            try:
+                if redis_client.get(cooldown_key):
+                    return {"twse": 0, "tpex": 0, "skipped": True}
+            except Exception:
+                pass
+        with _MONTHLY_REV_COOLDOWN_LOCK:
+            if now_ts < _MONTHLY_REV_COOLDOWN_UNTIL:
+                return {"twse": 0, "tpex": 0, "skipped": True}
+
+    if symbol:
+        validate_ticker_symbol(symbol.replace(".TW", "").replace(".TWO", ""))
+
+    with _redis_distributed_lock("lock:tw_monthly_revenue_sync", timeout=120, blocking=False) as acquired:
+        if not acquired:
+            return {"twse": 0, "tpex": 0, "skipped": True}
+
+        twse_rows = fetch_tw_monthly_revenue_all("twse")
+        tpex_rows = fetch_tw_monthly_revenue_all("tpex")
+
+        # 單次同步成本約 1 秒，寫入全市場以免後續個股重複打 OpenAPI
+        twse_cnt = upsert_monthly_revenue_rows(engine, twse_rows)
+        tpex_cnt = upsert_monthly_revenue_rows(engine, tpex_rows)
+
+        if twse_cnt + tpex_cnt > 0:
+            with _MONTHLY_REV_COOLDOWN_LOCK:
+                _MONTHLY_REV_COOLDOWN_UNTIL = time.time() + 21600  # 6 小時冷卻
+            if redis_client is not None:
+                try:
+                    redis_client.setex(cooldown_key, 21600, "1")
+                except Exception:
+                    pass
+        return {"twse": twse_cnt, "tpex": tpex_cnt, "skipped": False}
+
+
 def fetch_tw_market_metrics_all(source: str = "twse") -> list[dict]:
     """
     取得台股上市 (twse) 或上櫃 (tpex) 全市場估值指標原始清單。
@@ -748,7 +995,7 @@ def fetch_tw_market_metrics_all(source: str = "twse") -> list[dict]:
             "User-Agent": "Mozilla/5.0 (compatible; StockAIG/1.0)",
             "Accept": "application/json",
         }
-        resp = requests.get(openapi_url, headers=headers, timeout=20)
+        resp = safe_http_get(openapi_url, headers=headers, timeout=(5, 20))
         resp.raise_for_status()
         parsed = resp.json()
         if isinstance(parsed, list):
@@ -810,22 +1057,32 @@ def upsert_stock_metrics_rows(engine, rows: list[dict]) -> int:
 
 
 def _fetch_us_metric_from_yfinance(ticker: str, yf_session) -> Optional[dict]:
-    """透過 yfinance 取得單一美股 PE/PB/殖利率，內含 HTTP 429 頻率限制退避與 NaN/Inf 清洗。"""
-    import yfinance as yf
+    """透過 yfinance 取得單一美股 PE/PB/殖利率，內含 HTTP 429 頻率限制退避、單位正規化與 NaN/Inf 清洗。"""
     from stock_Django.mySQL_OP import clean_finite_float
 
-    clean_ticker = str(ticker or "").strip().upper()
-    if not clean_ticker:
+    try:
+        clean_ticker = validate_ticker_symbol(ticker)
+    except ValueError:
         return None
 
+    yf_major = int(str(getattr(yf, "__version__", "1")).split(".")[0])
     for attempt in range(2):
         try:
             t_obj = yf.Ticker(clean_ticker, session=yf_session)
             info = t_obj.info or {}
             pe = clean_finite_float(info.get('trailingPE'), round_digits=4)
             pb = clean_finite_float(info.get('priceToBook'), round_digits=4)
-            raw_dy = clean_finite_float(info.get('dividendYield'))
-            dy = clean_finite_float(raw_dy * 100, round_digits=4) if raw_dy is not None else None
+            price = info.get('currentPrice') or info.get('regularMarketPrice') or info.get('previousClose')
+            dy = clean_finite_float(
+                normalize_dividend_yield_pct(
+                    dividend_yield=info.get('dividendYield'),
+                    trailing_annual_dividend_yield=info.get('trailingAnnualDividendYield'),
+                    dividend_rate=info.get('dividendRate'),
+                    price=price,
+                    yf_major_version=yf_major,
+                ),
+                round_digits=4,
+            )
             return {"market": "us", "symbol": clean_ticker, "pe": pe, "pb": pb, "dy": dy}
         except Exception as exc:
             err_msg = str(exc).lower()
@@ -834,7 +1091,7 @@ def _fetch_us_metric_from_yfinance(ticker: str, yf_session) -> Optional[dict]:
                 logger.warning(f"[Metrics] {clean_ticker} 觸發 yfinance 429 頻率限制，等待 {backoff:.1f}s 後重試...")
                 time.sleep(backoff)
                 continue
-            logger.warning(f"Failed to fetch metrics for US ticker {clean_ticker}: {exc}")
+            logger.warning("Failed to fetch metrics for US ticker %s: %s", clean_ticker, redact_error_summary(exc))
             return None
     return None
 
@@ -922,13 +1179,12 @@ def _fallback_us_metric_from_db(engine, symbol: str) -> Optional[dict]:
 
 def sync_single_us_metric(engine, symbol: str) -> dict:
     """同步單一美股的 PE / PB / 殖利率至 stock_metrics（yfinance 失敗時自動降級本地 DB 計算）。"""
-    from curl_cffi.requests import Session as CurlSession
-
-    clean_sym = str(symbol or "").strip().upper()
-    if not clean_sym:
+    try:
+        clean_sym = validate_ticker_symbol(symbol)
+    except ValueError:
         return {"synced": 0, "metrics": {}}
 
-    yf_session = CurlSession(verify=False)
+    yf_session = create_secure_curl_session()
     metric = _fetch_us_metric_from_yfinance(clean_sym, yf_session)
     if not metric or (metric.get("pe") is None and metric.get("pb") is None and metric.get("dy") is None):
         fallback_metric = _fallback_us_metric_from_db(engine, clean_sym)
@@ -1011,7 +1267,7 @@ def sync_market_metrics_task(engine, market: str = "all") -> dict:
 
                 if us_symbols:
                     logger.info(f"[Metrics] Syncing metrics for {len(us_symbols)} US stocks using yfinance...")
-                    yf_session = CurlSession(verify=False)
+                    yf_session = create_secure_curl_session()
                     us_data = []
                     for ticker in us_symbols:
                         metric = _fetch_us_metric_from_yfinance(ticker, yf_session)

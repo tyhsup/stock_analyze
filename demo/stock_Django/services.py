@@ -5,6 +5,7 @@ import pandas as pd
 import numpy as np
 import os, json, requests, logging, subprocess
 import yfinance as yf
+from .http_security import create_secure_requests_session, normalize_dividend_yield_pct
 from .stock_utils import StockUtils
 from stock_Django import mySQL_OP
 from stock_Django import stock_chart
@@ -29,9 +30,8 @@ class StockService:
         self.cost_mgr = StockCostManager()
         self.yf_session = self.cost_mgr.curl_session
 
-        # requests session 保留給 web scraping 使用
-        self.session = requests.Session()
-        self.session.headers.update({
+        # requests session 保留給 web scraping 使用（強制 TLS 憑證驗證與重試保護）
+        self.session = create_secure_requests_session(headers={
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36'
         })
 
@@ -898,8 +898,15 @@ class StockService:
                                     fin_summary['gross_margin'] = round(info['grossMargins'] * 100, 2)
                                 if not fin_summary['revenue_growth'] and info.get('revenueGrowth'):
                                     fin_summary['revenue_growth'] = round(info['revenueGrowth'] * 100, 2)
-                                if not fin_summary['dividend_yield'] and info.get('dividendYield'):
-                                    fin_summary['dividend_yield'] = round(info['dividendYield'] * 100, 4)
+                                dy_pct = normalize_dividend_yield_pct(
+                                    dividend_yield=info.get('dividendYield'),
+                                    trailing_annual_dividend_yield=info.get('trailingAnnualDividendYield'),
+                                    dividend_rate=info.get('dividendRate'),
+                                    price=info.get('currentPrice') or info.get('regularMarketPrice') or info.get('previousClose'),
+                                    yf_major_version=int(str(getattr(yf, '__version__', '1')).split('.')[0]),
+                                )
+                                if not fin_summary['dividend_yield'] and dy_pct is not None:
+                                    fin_summary['dividend_yield'] = dy_pct
 
                             # Final Dynamic Calculation
                             if not fin_summary.get('pe') or not fin_summary.get('pb'):

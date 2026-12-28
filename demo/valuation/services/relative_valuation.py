@@ -23,6 +23,9 @@ class RelativeValuator:
         self.total_debt = start_data.get('total_debt', 0)
         self.cash = start_data.get('cash', 0)
         self.net_debt = self.total_debt - self.cash
+        self.equity = float(start_data.get('equity', 0) or 0)
+        raw_bvps = float(start_data.get('bvps', 0) or 0)
+        self.bvps = raw_bvps if raw_bvps > 0 else (self.equity / self.shares if self.equity > 0 else 0.0)
         
         # 計算現行指標 (Current Multiples)
         self.eps = self.net_income / self.shares
@@ -32,11 +35,12 @@ class RelativeValuator:
         self.ev = self.market_cap + self.net_debt
         self.ev_ebitda = self.ev / self.ebitda if self.ebitda > 0 else float('inf')
 
-    def calculate_implied_fair_value(self, target_pe=None, target_ev_ebitda=None):
+    def calculate_implied_fair_value(self, target_pe=None, target_ev_ebitda=None, target_pb=None):
         """
         基於目標倍數計算隱含價值
         target_pe: 目標本益比 (如 20x)
         target_ev_ebitda: 目標 EV/EBITDA (如 12x)
+        target_pb: 目標股價淨值比 (如 2.5x)
         """
         results = {}
         
@@ -59,6 +63,13 @@ class RelativeValuator:
             results['ev_ebitda_approach'] = {
                 'target_multiple': target_ev_ebitda,
                 'implied_price': implied_price_ev
+            }
+
+        if target_pb and target_pb > 0 and self.bvps > 0:
+            implied_price_pb = float(target_pb) * float(self.bvps)
+            results['pb_approach'] = {
+                'target_multiple': float(target_pb),
+                'implied_price': implied_price_pb
             }
             
         return results

@@ -8,6 +8,7 @@ import logging
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 import requests
+from stock_Django.http_security import safe_http_get, redact_error_summary
 import pandas as pd
 from bs4 import BeautifulSoup
 from datetime import datetime, date
@@ -70,9 +71,13 @@ class TDCCDistributionManager:
         """串流下載大型 CSV 檔案並存入本地，配合 SSL 容錯"""
         logger.info(f"開始下載集保所股權分散表 CSV...")
         try:
-            import urllib3
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            response = requests.get(self.csv_url, headers=self.headers, stream=True, timeout=60, verify=False)
+            response = safe_http_get(
+                self.csv_url,
+                headers=self.headers,
+                stream=True,
+                timeout=(10, 60),
+                max_bytes=120 * 1024 * 1024,
+            )
             if response.status_code != 200:
                 logger.error(f"下載失敗，HTTP 狀態碼: {response.status_code}")
                 return False

@@ -106,8 +106,8 @@ class ChipsDefensiveAndIntegrationTests(TestCase):
         mock_resp_tpex.status_code = 200
         mock_resp_tpex.json.return_value = {"tables": [{"data": []}]}
 
-        with patch("stock_Django.stock_investor_tpex.requests.post", return_value=mock_resp_tpex), \
-             patch("stock_Django.stock_investor_tpex.requests.get", return_value=mock_resp_tpex), \
+        with patch("stock_Django.stock_investor_tpex.safe_http_post", return_value=mock_resp_tpex), \
+             patch("stock_Django.stock_investor_tpex.safe_http_get", return_value=mock_resp_tpex), \
              patch("stock_Django.stock_investor_tpex.TPExInvestorSeleniumManager") as mock_tpex_sel:
             ok = tpex_mgr.update_single_day(date(2026, 12, 3))
             self.assertFalse(ok)
@@ -246,8 +246,8 @@ class ChipsDefensiveAndIntegrationTests(TestCase):
             tpex_mgr.sql = MagicMock()
             tpex_mgr.headers = {}
             bad_resp = MagicMock(status_code=503)
-            with patch("stock_Django.stock_investor_tpex.requests.post", return_value=bad_resp), \
-                 patch("stock_Django.stock_investor_tpex.requests.get", return_value=bad_resp), \
+            with patch("stock_Django.stock_investor_tpex.safe_http_post", return_value=bad_resp), \
+                 patch("stock_Django.stock_investor_tpex.safe_http_get", return_value=bad_resp), \
                  patch("stock_Django.stock_investor_tpex.TPExInvestorSeleniumManager") as mock_tpex_sel:
                 self.assertFalse(tpex_mgr.update_single_day(date(2026, 12, 3)))
                 mock_tpex_sel.assert_not_called()
@@ -294,6 +294,9 @@ class ChipsDefensiveAndIntegrationTests(TestCase):
         ticker = "2330.TW"
         data_freshness._investor_cooldown.pop(ticker, None)
         data_freshness._refresh_status.pop(ticker, None)
+        rc = data_freshness._get_redis_client()
+        if rc is not None:
+            rc.delete(f"freshness:cooldown:{ticker}")
 
         cache.set("stock_data_2330.TW_10", {"stale": True}, 15)
         cache.set("industry_flow_10_0.50_0.30_0.20", {"stale": True}, 600)

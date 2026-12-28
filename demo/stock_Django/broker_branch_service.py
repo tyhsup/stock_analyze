@@ -13,7 +13,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
-import urllib3
+from stock_Django.http_security import safe_http_get
 from bs4 import BeautifulSoup
 from sqlalchemy import text
 
@@ -21,8 +21,6 @@ try:
     from . import mySQL_OP
 except ImportError:
     import mySQL_OP
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 logger = logging.getLogger(__name__)
 
@@ -300,7 +298,7 @@ class BrokerBranchService:
             headers = {"User-Agent": random.choice(USER_AGENTS)}
             try:
                 time.sleep(random.uniform(2.0, 3.5))
-                resp = requests.get(url, headers=headers, timeout=12, verify=False)
+                resp = safe_http_get(url, headers=headers, timeout=(5, 12))
                 if resp.status_code != 200 or not resp.content:
                     continue
 

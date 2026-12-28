@@ -18,26 +18,12 @@ from .stock_resolver import clean_and_normalize_text
 logger = logging.getLogger(__name__)
 
 
+from stock_Django.http_security import json_safe_value
+
+
 def _json_safe(val: Any) -> Any:
-    """將 Decimal、NaN、Inf、Timestamp 與 datetime 安全轉換為標準 JSON 基本型別。"""
-    if val is None:
-        return None
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, Decimal):
-        f = float(val)
-        return None if (math.isnan(f) or math.isinf(f)) else f
-    if isinstance(val, float):
-        return None if (math.isnan(val) or math.isinf(val)) else round(val, 4)
-    if isinstance(val, int):
-        return val
-    if isinstance(val, (datetime, date, pd.Timestamp)):
-        return val.strftime("%Y-%m-%d")
-    if isinstance(val, dict):
-        return {str(k): _json_safe(v) for k, v in val.items()}
-    if isinstance(val, (list, tuple)):
-        return [_json_safe(v) for v in val]
-    return str(val)
+    """將 Decimal、NumPy 標量/陣列、NaN、Inf、Timestamp 與 datetime 安全轉換為標準 JSON 基本型別。"""
+    return json_safe_value(val, round_digits=4)
 
 
 def _format_commercial_unit(num: Any) -> str:
@@ -326,21 +312,57 @@ def aggregate_stock_bundle(
 
             val_res = ValuationService.calculate_valuation(valuation_symbol)
             if isinstance(val_res, dict) and "error" not in val_res:
-                bundle["valuation"] = _json_safe({
-                    "is_etf": bool(val_res.get("is_etf")),
-                    "currency": val_res.get("currency", "TWD" if is_tw else "USD"),
-                    "current_price": val_res.get("current_price"),
-                    "fair_value": val_res.get("fair_value") or val_res.get("blended_value"),
-                    "dcf_value": val_res.get("dcf_value") or val_res.get("dcf_per_share"),
-                    "pe_value": val_res.get("pe_value"),
-                    "pb_value": val_res.get("pb_value"),
-                    "graham_value": val_res.get("graham_value"),
-                    "upside": val_res.get("upside"),
-                    "wacc": val_res.get("wacc"),
-                    "terminal_growth": val_res.get("terminal_growth"),
-                    "is_flagged": bool(val_res.get("is_flagged")),
-                    "flag_reason": val_res.get("flag_reason", ""),
-                })
+                is_etf_res = bool(val_res.get("is_etf"))
+                if is_etf_res:
+                    etf_cur = val_res.get("current_price")
+                    etf_nav = val_res.get("nav_price")
+                    etf_upside = None
+                    if etf_cur and etf_nav and float(etf_cur) > 0:
+                        etf_upside = round((float(etf_nav) / float(etf_cur)) - 1.0, 4)
+                    bundle["valuation"] = _json_safe({
+                        "is_etf": True,
+                        "currency": val_res.get("currency", "TWD" if is_tw else "USD"),
+                        "current_price": etf_cur,
+                        "fair_value": etf_nav,
+                        "nav_price": etf_nav,
+                        "discount_premium_pct": val_res.get("discount_premium_pct"),
+                        "dividend_yield": val_res.get("dividend_yield"),
+                        "nav_status": val_res.get("nav_status", ""),
+                        "dcf_value": None,
+                        "pe_value": None,
+                        "pb_value": None,
+                        "graham_value": None,
+                        "ev_ebitda_value": None,
+                        "upside": etf_upside,
+                        "wacc": None,
+                        "terminal_growth": None,
+                        "is_flagged": False,
+                        "flag_reason": "",
+                    })
+                else:
+                    dcf_block = val_res.get("dcf") or {}
+                    mkt_block = val_res.get("market_approach") or {}
+                    assump_block = val_res.get("assumptions") or {}
+                    flag_reasons = val_res.get("flag_reasons") or []
+                    flag_reason_str = val_res.get("flag_reason") or (
+                        "；".join(str(x) for x in flag_reasons if x) if isinstance(flag_reasons, list) else ""
+                    )
+                    bundle["valuation"] = _json_safe({
+                        "is_etf": False,
+                        "currency": val_res.get("currency", "TWD" if is_tw else "USD"),
+                        "current_price": val_res.get("current_price"),
+                        "fair_value": val_res.get("fair_value") if val_res.get("fair_value") is not None else val_res.get("blended_value"),
+                        "dcf_value": dcf_block.get("implied_price") if isinstance(dcf_block, dict) else (val_res.get("dcf_value") or val_res.get("dcf_per_share")),
+                        "pe_value": mkt_block.get("pe_price") if isinstance(mkt_block, dict) else val_res.get("pe_value"),
+                        "pb_value": mkt_block.get("pb_price") if isinstance(mkt_block, dict) else val_res.get("pb_value"),
+                        "ev_ebitda_value": mkt_block.get("ev_ebitda_price") if isinstance(mkt_block, dict) else None,
+                        "graham_value": val_res.get("graham_value"),
+                        "upside": val_res.get("upside"),
+                        "wacc": dcf_block.get("wacc") if (isinstance(dcf_block, dict) and dcf_block.get("wacc") is not None) else assump_block.get("wacc"),
+                        "terminal_growth": assump_block.get("exit_growth_rate") if isinstance(assump_block, dict) else val_res.get("terminal_growth"),
+                        "is_flagged": bool(val_res.get("is_flagged")),
+                        "flag_reason": flag_reason_str,
+                    })
             else:
                 bundle["valuation"] = {"error": (val_res or {}).get("error", "估值資料不足")}
         except Exception as exc:

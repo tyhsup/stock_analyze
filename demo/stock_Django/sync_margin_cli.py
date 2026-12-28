@@ -9,10 +9,8 @@ from pathlib import Path
 from datetime import datetime, timedelta, date
 from typing import List, Dict, Any, Optional
 import requests
-import urllib3
+from stock_Django.http_security import safe_http_get, redact_error_summary
 from django.db import connection, transaction
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 logger = logging.getLogger(__name__)
 
@@ -202,7 +200,7 @@ def fetch_tpex_margin_api(target_date: Optional[str] = None) -> List[Dict[str, A
         "Referer": "https://www.tpex.org.tw/zh-tw/mainboard/trading/margin-trading/transactions.html",
     }
     try:
-        resp = requests.get(url, headers=headers, timeout=20, verify=False)
+        resp = safe_http_get(url, headers=headers, timeout=(5, 20))
         if resp.status_code != 200:
             logger.warning(f"TPEx margin API HTTP 狀態非 200 ({resp.status_code}) for {date_str}")
             return []

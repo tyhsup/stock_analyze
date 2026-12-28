@@ -465,6 +465,10 @@
         const items = [
             ["PE (TTM)", m.pe],
             ["PB", m.pb],
+            ["殖利率 (%)", m.dividend_yield],
+            ["月營收月增率 (%)", m.revenue_mom],
+            ["月營收年增率 (%)", m.revenue_yoy],
+            ["季／年營收成長率 (%)", m.revenue_growth],
             ["EPS", m.eps],
             ["ROE (%)", m.roe],
             ["毛利率 (%)", m.gross_margin],
@@ -554,17 +558,30 @@
             return;
         }
 
-        const rows = [
-            ["幣別", valData.currency || "--"],
-            ["目前市價", valData.current_price],
-            ["綜合合理價值 (Blended Fair Value)", valData.fair_value],
-            ["DCF 模型估值", valData.dcf_value],
-            ["P/E 相對估值", valData.pe_value],
-            ["P/B 相對估值", valData.pb_value],
-            ["Graham 價值", valData.graham_value],
-            ["潛在空間 (Upside)", valData.upside !== null && valData.upside !== undefined ? `${(Number(valData.upside) * 100).toFixed(2)}%` : "N/A"],
-            ["WACC 折現率", valData.wacc !== null && valData.wacc !== undefined ? `${(Number(valData.wacc) * 100).toFixed(2)}%` : "N/A"],
-        ];
+        const fmtPct = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? `${(Number(v) * 100).toFixed(2)}%` : "N/A");
+        const rows = valData.is_etf
+            ? [
+                ["標的類型", "ETF 淨值估值"],
+                ["幣別", valData.currency || "--"],
+                ["目前市價", valData.current_price],
+                ["ETF 預估淨值 (NAV)", valData.nav_price ?? valData.fair_value],
+                ["折溢價率 (%)", valData.discount_premium_pct !== null && valData.discount_premium_pct !== undefined ? `${Number(valData.discount_premium_pct).toFixed(2)}%` : "N/A"],
+                ["近一年配息殖利率 (%)", valData.dividend_yield !== null && valData.dividend_yield !== undefined ? `${Number(valData.dividend_yield).toFixed(2)}%` : "N/A"],
+                ["預估潛在空間 (NAV/市價)", fmtPct(valData.upside)],
+                ["淨值狀態", valData.nav_status || "--"],
+            ]
+            : [
+                ["幣別", valData.currency || "--"],
+                ["目前市價", valData.current_price],
+                ["綜合合理價值 (Blended Fair Value)", valData.fair_value],
+                ["DCF 模型估值", valData.dcf_value],
+                ["P/E 相對估值", valData.pe_value],
+                ["P/B 相對估值", valData.pb_value],
+                ["Graham 價值", valData.graham_value],
+                ["潛在空間 (Upside)", fmtPct(valData.upside)],
+                ["WACC 折現率", fmtPct(valData.wacc)],
+                ["永續成長率 (Terminal Growth)", fmtPct(valData.terminal_growth)],
+            ];
 
         const grid = createEl("div", "row g-2");
         rows.forEach(([label, v]) => {

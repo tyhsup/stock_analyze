@@ -3,6 +3,11 @@ import json
 import logging
 import numpy as np
 import pandas as pd
+
+try:
+    from .http_security import json_safe_value, normalize_prompt_text
+except ImportError:
+    from stock_Django.http_security import json_safe_value, normalize_prompt_text
 try:
     import tensorflow as tf
     HAS_TENSORFLOW = True
@@ -383,7 +388,7 @@ class IntegratedStockPredModel:
         import subprocess
         import shutil
         
-        macro_data_str = json.dumps(latest_macro_data, ensure_ascii=False) if latest_macro_data else "{}"
+        macro_data_str = json.dumps(json_safe_value(latest_macro_data), ensure_ascii=False, allow_nan=False) if latest_macro_data else "{}"
         market_str = "台灣股市" if is_tw else "美國股市"
         
         prompt = (
@@ -508,7 +513,7 @@ class IntegratedStockPredModel:
             splits_str = "近期無股票分割紀錄（價格序列未受分割跳空影響）"
 
         # 籌碼資料
-        chips_str = json.dumps(chips_features, ensure_ascii=False)
+        chips_str = json.dumps(json_safe_value(chips_features), ensure_ascii=False, allow_nan=False)
         
         # 輿情情緒
         pos = sentiment_summary.get('positive', 0)
@@ -518,8 +523,8 @@ class IntegratedStockPredModel:
         senti_score = sentiment_summary.get('score', 50.0)
         
         # 基本面財務指標數據提取
-        data_src = fundamental_features.get('data_source', 'TWSE/SEC 官方資料庫')
-        data_per = fundamental_features.get('data_period', '最新季度 TTM')
+        data_src = normalize_prompt_text(fundamental_features.get('data_source', 'TWSE/SEC 官方資料庫'), max_chars=120)
+        data_per = normalize_prompt_text(fundamental_features.get('data_period', '最新季度 TTM'), max_chars=80)
         pe = fundamental_features.get('pe', 'N/A')
         eps = fundamental_features.get('eps', 'N/A')
         pb = fundamental_features.get('pb', 'N/A')
@@ -536,7 +541,7 @@ class IntegratedStockPredModel:
         book_value = fundamental_features.get('book_value', 'N/A')
         dividend_yield = fundamental_features.get('dividend_yield', 'N/A')
         market_cap = fundamental_features.get('market_cap', 'N/A')
-        data_status = fundamental_features.get('data_status', '正常')
+        data_status = normalize_prompt_text(fundamental_features.get('data_status', '正常'), max_chars=120)
         
         # 構建 Prompt（整合技術指標協同判讀 SOP 最高規範）
         prompt = (
