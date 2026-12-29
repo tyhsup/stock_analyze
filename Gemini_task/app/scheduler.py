@@ -25,36 +25,63 @@ logger = logging.getLogger("scheduler.core")
 # 互斥任務類型分組定義（同組任務同一時間僅允許一個處於 running 狀態）
 MUTEX_GROUPS = [
     {
-        "tw_stock_cost", 
-        "tw_stock_price_only", 
-        "us_stock_cost", 
-        "us_stock_price_only"
+        "tw_stock_cost",
+        "tw_stock_price_only",
+        "us_stock_cost",
+        "us_stock_price_only",
     },
     {
         "daily_news_update",
         "tw_news_daily",
-        "us_news_daily"
+        "us_news_daily",
     },
     {
         "fundamental_update",
         "tw_fundamental_update",
-        "us_fundamental_update"
-    }
+        "us_fundamental_update",
+    },
+    {
+        "tw_listed_list_update",
+        "tw_otc_list_update",
+    },
 ]
+
+# 下游任務對上游公司清單更新任務之前置依賴關係（確保先更新名單再執行下游取得）
+LIST_DEPENDENCY_MAP = {
+    "tw_stock_cost": {"tw_listed_list_update", "tw_otc_list_update"},
+    "tw_stock_price_only": {"tw_listed_list_update", "tw_otc_list_update"},
+    "tw_fundamental_update": {"tw_listed_list_update", "tw_otc_list_update"},
+    "us_stock_cost": {"us_stock_list_update"},
+    "us_stock_price_only": {"us_stock_list_update"},
+    "us_fundamental_update": {"us_stock_list_update"},
+    "us_investor": {"us_stock_list_update"},
+    "fundamental_update": {"tw_listed_list_update", "tw_otc_list_update", "us_stock_list_update"},
+}
+
+RUNNING_HEARTBEAT_TIMEOUT_MINUTES = 10
+_configured_num_workers = 2
+
 
 def _recover_stale_running_jobs():
     """
-    啟動時恢復機制：將所有 status='running' 的任務重設為 failed
+    啟動時恢復機制：將所有殘留 status IN ('running', 'queued') 的任務重設為 failed，
+    並對具週期設定之定期任務補呼叫 reschedule_job，防止重啟後排程鏈中斷。
     """
     db = get_db_session()
     try:
-        stale_jobs = db.query(Job).filter(Job.status == "running").all()
+        stale_jobs = db.query(Job).filter(Job.status.in_(["running", "queued"])).all()
         for job in stale_jobs:
             job.status = "failed"
             job.completion_time = _now_taipei()
             job.remarks = f"系統重啟，自動將未完成的任務標記為 failed | {job.remarks or ''}"[:500]
             logger.info(f"已恢復卡死任務 ID {job.id} ({job.name}) 為 failed")
         db.commit()
+        for job in stale_jobs:
+            try:
+                reschedule_job(db, job)
+            except Exception as re_err:
+                logger.error(f"重啟復原續排任務 ID {job.id} 失敗: {re_err}")
+                db.rollback()
     except Exception as e:
         logger.error(f"恢復卡死任務失敗: {e}")
         db.rollback()
@@ -99,7 +126,7 @@ def get_db_session() -> Session:
 
 def worker_loop(worker_id: int):
     """
-    Worker 執行緒主迴圈：從 Queue 中取出 Job ID 並執行
+    Worker 執行緒主迴圈：從 Queue 中取出 Job ID，真正開始執行前才標記為 running 與起算心跳。
     """
     logger.info(f"Worker-{worker_id} 啟動完成")
     while not stop_event.is_set():
@@ -115,14 +142,10 @@ def worker_loop(worker_id: int):
             job = db.query(Job).filter(Job.id == job_id).first()
             if not job:
                 logger.warning(f"Job ID {job_id} 不存在於資料庫中")
-                job_queue.task_done()
-                db.close()
                 continue
                 
-            if job.status != "running":
-                logger.warning(f"Job ID {job_id} 狀態非 running (目前為 {job.status})，跳過執行")
-                job_queue.task_done()
-                db.close()
+            if job.status not in ("queued", "running"):
+                logger.warning(f"Job ID {job_id} 狀態非 queued/running (目前為 {job.status})，跳過執行")
                 continue
             
             start_time = _now_taipei()
@@ -132,8 +155,9 @@ def worker_loop(worker_id: int):
             if not executor_func:
                 raise ValueError(f"找不到任務類型 {job.task_type} 對應的執行器")
                 
-            # 初始化心跳時間
-            job.last_heartbeat = _now_taipei()
+            # 正式進入執行：轉為 running 並初始化心跳時間（防止排隊期間遭逾時誤殺）
+            job.status = "running"
+            job.last_heartbeat = start_time
             db.commit()
 
             # 啟動心跳執行緒
@@ -197,27 +221,49 @@ def worker_loop(worker_id: int):
 
     logger.info(f"Worker-{worker_id} 已安全退出")
 
+
+def _strip_system_error_prefix(remarks: str) -> str:
+    """移除重試與逾時過程附加的系統錯誤前綴，保留原始任務參數。"""
+    clean_remarks = (remarks or "").strip()
+    error_prefixes = ("Error:", "Heartbeat timeout:", "系統重啟")
+    while any(clean_remarks.startswith(prefix) for prefix in error_prefixes):
+        if " | " in clean_remarks:
+            clean_remarks = clean_remarks.split(" | ", 1)[-1].strip()
+        else:
+            clean_remarks = ""
+            break
+    return clean_remarks
+
+
 def reschedule_job(db: Session, job: Job):
     """
-    若是週期任務，自動新增下一次的 pending 排程
+    若是週期任務，自動新增下一次的 pending 排程（含過期多日對齊防補跑風暴與防重複檢查）。
     """
     if job.interval_days and job.interval_days >= 1:
-        # 下次觸發時間為「目前 trigger_time 加上 interval_days 天」
-        next_trigger = job.trigger_time + timedelta(days=job.interval_days)
+        now = _now_taipei()
+        base_trigger = job.trigger_time or now
+        next_trigger = base_trigger + timedelta(days=job.interval_days)
+        if next_trigger <= now:
+            aligned = now.replace(
+                hour=base_trigger.hour,
+                minute=base_trigger.minute,
+                second=base_trigger.second,
+                microsecond=base_trigger.microsecond,
+            )
+            if aligned <= now:
+                aligned += timedelta(days=1)
+            next_trigger = aligned
         
-        # 檢查是否已存在相同的 pending 任務，避免重複排程
+        # 檢查是否已存在未執行的同類型排程，避免重複建立
         exists = db.query(Job).filter(
             Job.task_type == job.task_type,
-            Job.status == "pending",
+            Job.status.in_(["pending", "queued"]),
             Job.interval_days == job.interval_days,
             Job.trigger_time == next_trigger
         ).first()
         
         if not exists:
-            # 清理 remarks 中的 Error 標記，只保留原本的參數（例如股票代號）
-            clean_remarks = job.remarks or ""
-            if "Error:" in clean_remarks and " | " in clean_remarks:
-                clean_remarks = clean_remarks.split(" | ", 1)[-1]
+            clean_remarks = _strip_system_error_prefix(job.remarks)
                 
             next_job = Job(
                 name=job.name,
@@ -234,7 +280,8 @@ def reschedule_job(db: Session, job: Job):
 
 def watcher_loop():
     """
-    Watcher 執行緒主迴圈：定期掃描資料庫中到達觸發時間的 pending 任務，並送入佇列
+    Watcher 執行緒主迴圈：監控執行中心跳逾時（並續排週期任務），
+    並依 Worker 容量限制與清單前置依賴將到期 pending 任務送入 queued 佇列。
     """
     logger.info("Watcher 執行緒啟動完成")
     while not stop_event.is_set():
@@ -242,21 +289,29 @@ def watcher_loop():
         try:
             now = _now_taipei()
             
-            # 1. 偵測狀態為 "running" 且 last_heartbeat 超時的任務 (例如 5 分鐘無心跳)
-            stale_threshold = now - timedelta(minutes=5)
+            # 1. 僅偵測真正處於 "running" 且 last_heartbeat 超過閾值的任務（queued 不計執行超時）
+            stale_threshold = now - timedelta(minutes=RUNNING_HEARTBEAT_TIMEOUT_MINUTES)
             stale_jobs = db.query(Job).filter(
                 Job.status == "running",
+                Job.last_heartbeat.isnot(None),
                 Job.last_heartbeat < stale_threshold
             ).all()
             
             for stale_job in stale_jobs:
                 stale_job.status = "failed"
                 stale_job.completion_time = now
-                stale_job.remarks = f"Heartbeat timeout: 任務已卡死且超過 5 分鐘無心跳 | {stale_job.remarks or ''}"[:500]
+                stale_job.remarks = f"Heartbeat timeout: 任務已卡死且超過 {RUNNING_HEARTBEAT_TIMEOUT_MINUTES} 分鐘無心跳 | {stale_job.remarks or ''}"[:500]
                 logger.error(f"偵測到任務卡死 (ID: {stale_job.id}, Name: {stale_job.name})，已強制標記為 failed")
             
             if stale_jobs:
                 db.commit()
+                # 核心修復：逾時標記 failed 後仍必須續排定期任務，避免自動化排程中斷
+                for stale_job in stale_jobs:
+                    try:
+                        reschedule_job(db, stale_job)
+                    except Exception as re_err:
+                        logger.error(f"逾時任務 ID {stale_job.id} 續排失敗: {re_err}")
+                        db.rollback()
 
             # 2. 撈出所有 trigger_time <= now 且狀態為 pending 的任務
             due_jobs = db.query(Job).filter(
@@ -264,37 +319,52 @@ def watcher_loop():
                 Job.trigger_time <= now
             ).order_by(Job.trigger_time.asc()).all()
             
-            # 3. 獲取目前所有正在執行的任務類型 (status='running')
-            running_jobs = db.query(Job).filter(Job.status == "running").all()
-            running_task_types = {j.task_type for j in running_jobs}
+            # 3. 獲取目前所有已入隊或正在執行的任務，落實佇列容量節流
+            in_flight_jobs = db.query(Job).filter(Job.status.in_(["queued", "running"])).all()
+            active_task_types = {j.task_type for j in in_flight_jobs}
+            due_task_types = {j.task_type for j in due_jobs}
+            max_in_flight = max(1, _configured_num_workers * 2)
+            current_in_flight = len(in_flight_jobs)
             
             for job in due_jobs:
-                # 判定當前任務類型是否與任何正在執行的任務衝突
+                if current_in_flight >= max_in_flight:
+                    logger.info(
+                        f"佇列已達上限 ({current_in_flight}/{max_in_flight})，"
+                        f"暫緩調度 Job ID {job.id} ({job.name}) 保留為 pending"
+                    )
+                    break
+
+                # 前置依賴檢查：若同市場清單更新任務正在處理、排隊或已到期，暫緩下游任務優先讓清單先執行
+                prereqs = LIST_DEPENDENCY_MAP.get(job.task_type, set())
+                blocking_prereqs = prereqs.intersection(active_task_types.union(due_task_types))
+                if blocking_prereqs:
+                    logger.info(
+                        f"任務 ID {job.id} ({job.name}) 等待前置清單任務 {sorted(blocking_prereqs)} 完成，暫緩調度"
+                    )
+                    continue
+
+                # 判定當前任務類型是否與任何正在執行或已入隊的任務衝突
                 conflict = False
                 for group in MUTEX_GROUPS:
                     if job.task_type in group:
-                        # 檢查該組中是否有其他同組的任務類型正在運行
-                        intersect = group.intersection(running_task_types)
+                        intersect = group.intersection(active_task_types)
                         if intersect:
                             conflict = True
-                            logger.info(f"任務 ID {job.id} ({job.name}, 類型: {job.task_type}) 由於同性質任務 {list(intersect)} 正在執行，暫緩本次調度")
+                            logger.info(f"任務 ID {job.id} ({job.name}, 類型: {job.task_type}) 由於同性質任務 {list(intersect)} 正在處理，暫緩本次調度")
                             break
                 
                 if conflict:
-                    # 有衝突，跳過這個任務，保留其為 pending，等下一個調度週期再行判定
                     continue
                     
-                # 無衝突，將該任務標記為 running 並加入執行佇列
-                job.status = "running"
-                job.last_heartbeat = now
+                # 無衝突且有容量：標記為 queued（Worker 領取時才轉 running 與計心跳）
+                job.status = "queued"
                 db.commit()
                 
-                # 為了避免在同一次 watcher_loop 掃描中，後續 due_jobs 與目前剛啟動的任務衝突，
-                # 必須將目前啟動的 job.task_type 立即加到 running_task_types 集合中
-                running_task_types.add(job.task_type)
+                active_task_types.add(job.task_type)
+                current_in_flight += 1
                 
                 job_queue.put(job.id)
-                logger.info(f"Watcher 已將 Job ID {job.id} ({job.name}) 送入執行佇列")
+                logger.info(f"Watcher 已將 Job ID {job.id} ({job.name}) 送入排隊佇列 (status=queued)")
                 
         except Exception as e:
             logger.error(f"Watcher 掃描任務失敗: {e}")
@@ -314,12 +384,13 @@ def start_scheduler(num_workers: int = 2):
     """
     啟動排程器守護執行緒 (Watcher 與 Workers)
     """
-    global watcher_thread, worker_threads, stop_event
+    global watcher_thread, worker_threads, stop_event, _configured_num_workers
     
     if watcher_thread is not None and watcher_thread.is_alive():
         logger.warning("排程器已在運行中，忽略啟動要求")
         return
         
+    _configured_num_workers = max(1, int(num_workers))
     stop_event.clear()
     
     # 啟動時先將卡住的 running 任務進行恢復 (改為 failed)

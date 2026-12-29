@@ -415,7 +415,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
         allJobs.forEach(job => {
             if (job.status === "running") running++;
-            else if (job.status === "pending") pending++;
+            else if (job.status === "pending" || job.status === "queued") pending++;
             else if (job.status === "completed") completed++;
             else if (job.status === "failed" || job.status === "cancelled") failed++;
         });
@@ -432,7 +432,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
         let filteredJobs = [];
         if (currentTab === "active") {
-            filteredJobs = allJobs.filter(job => job.status === "pending" || job.status === "running");
+            filteredJobs = allJobs.filter(job => job.status === "pending" || job.status === "queued" || job.status === "running");
         } else if (currentTab === "completed") {
             filteredJobs = allJobs.filter(job => job.status === "completed");
         } else if (currentTab === "failed") {
@@ -450,6 +450,9 @@ document.addEventListener("DOMContentLoaded", () => {
             if (job.status === "running") {
                 badgeClass = "badge-running";
                 statusText = "執行中";
+            } else if (job.status === "queued") {
+                badgeClass = "badge-pending";
+                statusText = "排隊中";
             } else if (job.status === "completed") {
                 badgeClass = "badge-completed";
                 statusText = "已完成";
@@ -483,7 +486,7 @@ document.addEventListener("DOMContentLoaded", () => {
                         <i class="bi bi-trash-fill"></i>
                     </button>
                 `;
-            } else if (job.status === "running") {
+            } else if (job.status === "running" || job.status === "queued") {
                 actionsHtml = `<span class="text-info spinner-border spinner-border-sm" role="status"></span>`;
             } else {
                 actionsHtml = `

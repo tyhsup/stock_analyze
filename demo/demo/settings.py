@@ -177,7 +177,8 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # ==========================================
 # Celery 異步排程與任務佇列配置
 # ==========================================
-CELERY_TIMEZONE = TIME_ZONE
+CELERY_TIMEZONE = 'Asia/Taipei'
+CELERY_ENABLE_UTC = False
 CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT = 30 * 60  # 30 分鐘硬超時防禦
 CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL', 'redis://127.0.0.1:6379/0')
@@ -185,16 +186,16 @@ CELERY_RESULT_BACKEND = os.getenv('CELERY_RESULT_BACKEND', 'redis://127.0.0.1:63
 
 from celery.schedules import crontab
 
-# Celery Beat 每日與每週排程設定 (統一以 TIME_ZONE = Asia/Taipei 台灣時間執行)
+# Celery Beat 每日與每週排程設定 (統一以 CELERY_TIMEZONE = Asia/Taipei 台灣時間執行)
 CELERY_BEAT_SCHEDULE = {
     'batch-valuation-tw-market-daily': {
         'task': 'valuation.tasks.batch_calculate_market_valuation',
-        'schedule': 86400.0,
+        'schedule': crontab(hour=16, minute=30, day_of_week='mon-fri'),
         'args': ('TW',),
     },
     'batch-valuation-us-market-daily': {
         'task': 'valuation.tasks.batch_calculate_market_valuation',
-        'schedule': 86400.0,
+        'schedule': crontab(hour=9, minute=30, day_of_week='tue-sat'),
         'args': ('US',),
     },
     'sync-tw-chips-and-margin-daily': {

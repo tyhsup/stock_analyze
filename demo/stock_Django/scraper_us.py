@@ -1,35 +1,82 @@
-import requests
+import os
 import pandas as pd
 import time
 from .scraper_utils import get_random_ua, smart_delay
 from .mySQL_OP import OP_Fun
 import logging
 
+try:
+    from .http_security import safe_http_get
+except (ImportError, ValueError):
+    from stock_Django.http_security import safe_http_get
+
 logger = logging.getLogger(__name__)
 
-# SEC 要求 User-Agent 必須包含聯絡資訊
+# SEC 要求 User-Agent 必須包含聯絡資訊，優先讀取環境變數
+_SEC_UA = os.getenv("SEC_USER_AGENT", "StockAnalysisApp/1.0 (admin@stockanalysis.local)").strip()
 SEC_HEADERS = {
-    "User-Agent": "MyStockApp/1.0 (contact@example.com)",
+    "User-Agent": _SEC_UA,
     "Accept-Encoding": "gzip, deflate",
     "Host": "data.sec.gov"
 }
 
+
+def classify_us_asset_type(symbol: str, name: str = "") -> str:
+    """依 SEC Ticker 與名稱規則分類美股資產型態，隔離權證、單位與衍生代碼。"""
+    sym = str(symbol or "").strip().upper()
+    nm = str(name or "").strip().upper()
+
+    if not sym:
+        return "other"
+    if sym.endswith(("-WT", ".WT", "/WT")) or "WARRANT" in nm:
+        return "warrant"
+    if sym.endswith(("-UN", ".UN", "/UN")) or "UNITS" in nm:
+        return "unit"
+    if sym.endswith(("-RI", ".RI", "/RI")):
+        return "right"
+    if "-P" in sym or ".P" in sym:
+        return "preferred"
+
+    if len(sym) == 5 and sym.isalpha():
+        last_ch = sym[-1]
+        if last_ch == "W":
+            return "warrant"
+        if last_ch == "U":
+            return "unit"
+        if last_ch == "R":
+            return "right"
+        if last_ch == "F":
+            return "otc_foreign"
+        if last_ch == "Y":
+            return "otc_adr"
+
+    return "stock"
+
+
 def get_us_stock_list():
-    """從 SEC 獲取 Ticker to CIK 映射"""
+    """從 SEC 獲取 Ticker to CIK 映射並分類為正規股與衍生性標的。"""
     url = "https://www.sec.gov/files/company_tickers.json"
-    headers = {"User-Agent": SEC_HEADERS["User-Agent"]}
-    
-    res = requests.get(url, headers=headers, timeout=20)
+    headers = {"User-Agent": _SEC_UA}
+
+    res = safe_http_get(url, headers=headers, timeout=(5, 20))
     res.raise_for_status()
     data = res.json()
-    
+
     # 轉換成 DataFrame
     df = pd.DataFrame.from_dict(data, orient='index')
     df.rename(columns={'ticker': 'symbol', 'title': 'name', 'cik_str': 'cik'}, inplace=True)
-    
+    df['symbol'] = df['symbol'].astype(str).str.strip().str.upper()
+    df['name'] = df['name'].astype(str).str.strip().str[:100]
+
     # CIK 必須補滿 10 位數
     df['cik'] = df['cik'].astype(str).str.zfill(10)
-    df['market'] = 'US' # 簡化處理
+    df['market'] = 'US'
+    df['asset_type'] = [
+        classify_us_asset_type(sym, nm)
+        for sym, nm in zip(df['symbol'], df['name'])
+    ]
+    df['status'] = 'active'
+    df = df.drop_duplicates(subset=['symbol'], keep='first').reset_index(drop=True)
     return df
 
 def scrape_us_financials(symbol, cik):
@@ -40,7 +87,7 @@ def scrape_us_financials(symbol, cik):
     url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
     
     try:
-        res = requests.get(url, headers=SEC_HEADERS, timeout=25)
+        res = safe_http_get(url, headers=SEC_HEADERS, timeout=(5, 25))
         if res.status_code != 200:
             print(f"DEBUG: SEC API Error {res.status_code} for {symbol}")
             return pd.DataFrame()

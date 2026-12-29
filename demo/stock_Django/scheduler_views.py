@@ -147,8 +147,8 @@ def trigger_job_immediately(request, job_id):
         if not job:
             return JsonResponse({"detail": "找不到該任務"}, status=404)
             
-        if job.status == "running":
-            return JsonResponse({"detail": "該任務目前正在執行中，無法立即觸發"}, status=400)
+        if job.status in ("running", "queued"):
+            return JsonResponse({"detail": "該任務目前正在執行或排隊中，無法立即觸發"}, status=400)
             
         job.status = "pending"
         job.trigger_time = _now_taipei()
@@ -180,8 +180,8 @@ def delete_job(request, job_id):
         if not job:
             return JsonResponse({"detail": "找不到該任務"}, status=404)
             
-        if job.status == "running":
-            return JsonResponse({"detail": "任務執行中，無法刪除或取消"}, status=400)
+        if job.status in ("running", "queued"):
+            return JsonResponse({"detail": "任務執行或排隊中，無法刪除或取消"}, status=400)
             
         if job.status == "pending":
             db.delete(job)
@@ -212,7 +212,7 @@ def update_job_heartbeat(request, job_id):
         if job.status != "running":
             return JsonResponse({"detail": "任務並非執行中狀態，拒絕更新心跳"}, status=400)
             
-        job.last_heartbeat = datetime.now()
+        job.last_heartbeat = _now_taipei()
         db.commit()
         return JsonResponse({"status": "ok", "last_heartbeat": job.last_heartbeat.isoformat()})
     except Exception as e:

@@ -19,22 +19,62 @@ from valuation.services.valuation_service import ValuationService
 logger = logging.getLogger(__name__)
 
 
-def _get_market_symbols(market: str = 'TW') -> List[str]:
-    """從資料庫獲取目標市場的有效股票代碼清單，具備安全 Fallback"""
+def _get_market_symbols(market: str = 'TW', limit: int = 200) -> List[str]:
+    """
+    從活躍台美股公司清單 (stocks_tw / stocks_us) 獲取待估值標的，
+    僅選取 status='active' 且具一般股票/創新板資格之公司，依最久未估值優先輪詢，並具備安全 Fallback。
+    """
     market = str(market).strip().upper()
+    safe_limit = max(1, min(int(limit or 200), 1000))
     symbols: List[str] = []
     db_op = OP_Fun()
 
     try:
-        if market == 'TW':
-            query = "SELECT symbol FROM stocks_tw WHERE status = 'active' OR status IS NULL LIMIT 200"
-            with db_op.engine.connect() as conn:
-                rows = conn.execute(text(query)).fetchall()
-                symbols = [f"{r[0]}.TW" if not (r[0].endswith('.TW') or r[0].endswith('.TWO')) else r[0] for r in rows if r and r[0]]
-        else:
-            query = "SELECT symbol FROM stocks_us WHERE status = 'active' OR status IS NULL LIMIT 200"
-            with db_op.engine.connect() as conn:
-                rows = conn.execute(text(query)).fetchall()
+        with db_op.engine.connect() as conn:
+            if market == 'TW':
+                query = """
+                    SELECT s.symbol, s.market
+                    FROM stocks_tw s
+                    LEFT JOIN (
+                        SELECT
+                            REPLACE(REPLACE(UPPER(symbol), '.TWO', ''), '.TW', '') AS base_sym,
+                            MAX(created_at) AS latest_calc
+                        FROM valuation_valuationresult
+                        WHERE market = 'TW'
+                        GROUP BY REPLACE(REPLACE(UPPER(symbol), '.TWO', ''), '.TW', '')
+                    ) v ON s.symbol = v.base_sym
+                    WHERE s.status = 'active'
+                      AND s.asset_type IN ('stock', 'innovation')
+                    ORDER BY COALESCE(v.latest_calc, '1970-01-01') ASC, s.symbol ASC
+                    LIMIT :lim
+                """
+                rows = conn.execute(text(query), {"lim": safe_limit}).fetchall()
+                for row in rows:
+                    if not row or not row[0]:
+                        continue
+                    sym = str(row[0]).strip().upper()
+                    mkt = str(row[1] or "").strip().lower()
+                    if sym.endswith('.TW') or sym.endswith('.TWO'):
+                        symbols.append(sym)
+                    else:
+                        suffix = '.TWO' if mkt in ('otc', 'two') else '.TW'
+                        symbols.append(f"{sym}{suffix}")
+            else:
+                query = """
+                    SELECT s.symbol
+                    FROM stocks_us s
+                    LEFT JOIN (
+                        SELECT UPPER(symbol) AS sym, MAX(created_at) AS latest_calc
+                        FROM valuation_valuationresult
+                        WHERE market = 'US'
+                        GROUP BY UPPER(symbol)
+                    ) v ON s.symbol = v.sym
+                    WHERE s.status = 'active'
+                      AND s.asset_type = 'stock'
+                    ORDER BY COALESCE(v.latest_calc, '1970-01-01') ASC, s.symbol ASC
+                    LIMIT :lim
+                """
+                rows = conn.execute(text(query), {"lim": safe_limit}).fetchall()
                 symbols = [str(r[0]).strip().upper() for r in rows if r and r[0]]
     except Exception as ex:
         logger.warning(f"[Celery] 從資料庫獲取 {market} 股票代碼失敗，啟用安全 Fallback: {ex}")

@@ -139,11 +139,16 @@ class OP_Fun:
                     insert_sql = f"INSERT IGNORE INTO `{table_name}` SELECT * FROM `{temp_table}`"
 
                 conn.execute(text(insert_sql))
-                conn.execute(text(f"DROP TABLE `{temp_table}`"))
             logger.info(f"成功更新 {table_name}")
         except Exception as e:
             logger.error(f"上傳至 {table_name} 失敗: {e}")
             raise
+        finally:
+            try:
+                with self.engine.begin() as cleanup_conn:
+                    cleanup_conn.execute(text(f"DROP TABLE IF EXISTS `{temp_table}`"))
+            except Exception as cleanup_err:
+                logger.warning(f"清理暫存表 {temp_table} 失敗: {cleanup_err}")
 
     def get_cost_data(self, table_name, columns_name='*', stock_number=None):
         """讀取資料函式"""
@@ -576,7 +581,10 @@ class OP_Fun:
                 symbol VARCHAR(20) PRIMARY KEY,
                 name VARCHAR(100),
                 market VARCHAR(20),
-                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+                status VARCHAR(20) NOT NULL DEFAULT 'active',
+                asset_type VARCHAR(30) NOT NULL DEFAULT 'stock',
+                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                INDEX idx_tw_status_type (status, asset_type)
             )
             """,
             # 股票基本資訊表 (US)
@@ -586,8 +594,25 @@ class OP_Fun:
                 name VARCHAR(100),
                 market VARCHAR(20),
                 cik VARCHAR(20),
-                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+                status VARCHAR(20) NOT NULL DEFAULT 'active',
+                asset_type VARCHAR(30) NOT NULL DEFAULT 'stock',
+                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                INDEX idx_us_status_type (status, asset_type)
             )
+            """,
+            # 股價表 (TW) - 確保 Date + number 唯一索引防重寫
+            """
+            CREATE TABLE IF NOT EXISTS stock_cost (
+                number VARCHAR(20) NOT NULL,
+                Date DATETIME NOT NULL,
+                Open DOUBLE DEFAULT NULL,
+                High DOUBLE DEFAULT NULL,
+                Low DOUBLE DEFAULT NULL,
+                Close DOUBLE DEFAULT NULL,
+                Volume BIGINT DEFAULT NULL,
+                UNIQUE KEY idx_stock_cost_unique (Date, number),
+                KEY idx_stock_cost_number (number)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """,
             # 財報原始數據表 (TW) - 窄表格式
             """
@@ -755,35 +780,168 @@ class OP_Fun:
 
         logger.info(f"{market.upper()} 財報數據批量寫入完成：{len(df)} 筆")
 
-    def upsert_stocks_info(self, df, market='tw'):
-        """更新股票基本資訊"""
+    def upsert_stocks_info(
+        self,
+        df,
+        market: str = 'tw',
+        mark_missing_inactive: bool = False,
+        min_expected_count: int = 0,
+        scoped_market_filter: Optional[str] = None,
+    ) -> Dict[str, int]:
+        """
+        更新台／美股公司基本資訊清單，支援 asset_type 分類與達安全筆數門檻時執行缺席標的軟下市 (status='inactive')。
+        """
         if df.empty:
-            return
+            return {"upserted": 0, "inactivated": 0}
 
-        table_name = f'stocks_{market}'
-        if market == 'tw':
-            cols = ["symbol", "name", "market"]
-            update_clause = "name = VALUES(name), market = VALUES(market)"
-            placeholders = "%s, %s, %s"
+        market_norm = str(market or 'tw').strip().lower()
+        table_name = f'stocks_{market_norm}'
+        clean_df = df.copy()
+        clean_df['symbol'] = clean_df['symbol'].astype(str).str.strip().str.upper()
+        clean_df['name'] = clean_df['name'].astype(str).str.strip().str[:100]
+        clean_df = clean_df[clean_df['symbol'] != ''].drop_duplicates(subset=['symbol'], keep='first')
+        if clean_df.empty:
+            return {"upserted": 0, "inactivated": 0}
+
+        if 'asset_type' not in clean_df.columns:
+            clean_df['asset_type'] = 'stock'
+        clean_df['asset_type'] = clean_df['asset_type'].fillna('stock').astype(str).str.strip().str.lower().str[:30]
+        if 'status' not in clean_df.columns:
+            clean_df['status'] = 'active'
+        clean_df['status'] = clean_df['status'].fillna('active').astype(str).str.strip().str.lower().str[:20]
+
+        if market_norm == 'tw':
+            cols = ["symbol", "name", "market", "status", "asset_type"]
+            update_clause = (
+                "name = VALUES(name), market = VALUES(market), "
+                "status = VALUES(status), asset_type = VALUES(asset_type)"
+            )
+            placeholders = "%s, %s, %s, %s, %s"
         else:
-            cols = ["symbol", "name", "market", "cik"]
-            update_clause = "name = VALUES(name), market = VALUES(market), cik = VALUES(cik)"
-            placeholders = "%s, %s, %s, %s"
+            if 'cik' not in clean_df.columns:
+                clean_df['cik'] = None
+            cols = ["symbol", "name", "market", "cik", "status", "asset_type"]
+            update_clause = (
+                "name = VALUES(name), market = VALUES(market), cik = VALUES(cik), "
+                "status = VALUES(status), asset_type = VALUES(asset_type)"
+            )
+            placeholders = "%s, %s, %s, %s, %s, %s"
 
         sql = f"""
             INSERT INTO {table_name} ({', '.join(cols)})
             VALUES ({placeholders})
             ON DUPLICATE KEY UPDATE {update_clause}
         """
-        data_list = [tuple(x) for x in df[cols].values]
+        data_list = [tuple(x) for x in clean_df[cols].values]
+        valid_symbols = clean_df['symbol'].tolist()
+        inactivated_count = 0
 
         with self.engine.begin() as conn:
             try:
-                conn.exec_driver_sql(sql, data_list)
-                logger.info(f"{market.upper()} 股票資訊更新完成：{len(df)} 筆")
+                batch_size = 500
+                for idx in range(0, len(data_list), batch_size):
+                    conn.exec_driver_sql(sql, data_list[idx:idx + batch_size])
+
+                if mark_missing_inactive and min_expected_count > 0 and len(valid_symbols) >= int(min_expected_count):
+                    # 分批比對缺席標的並標記 status='inactive'，避免一次性長清單 IN 子句逾時或誤殺
+                    active_set = set(valid_symbols)
+                    if scoped_market_filter:
+                        existing_rows = conn.execute(
+                            text(f"SELECT symbol FROM {table_name} WHERE market = :mkt AND status = 'active'"),
+                            {"mkt": str(scoped_market_filter).strip()},
+                        ).fetchall()
+                    else:
+                        existing_rows = conn.execute(
+                            text(f"SELECT symbol FROM {table_name} WHERE status = 'active'")
+                        ).fetchall()
+
+                    missing_syms = [r[0] for r in existing_rows if r and r[0] and str(r[0]).strip().upper() not in active_set]
+                    if missing_syms:
+                        inact_stmt = text(
+                            f"UPDATE {table_name} SET status = 'inactive' WHERE symbol IN :syms"
+                        ).bindparams(bindparam("syms", expanding=True))
+                        for idx in range(0, len(missing_syms), 500):
+                            chunk_syms = missing_syms[idx:idx + 500]
+                            res = conn.execute(inact_stmt, {"syms": chunk_syms})
+                            inactivated_count += int(res.rowcount or 0)
+
+                logger.info(
+                    f"{market_norm.upper()} 股票資訊更新完成：寫入 {len(data_list)} 筆，軟下市標記 {inactivated_count} 筆"
+                )
+                return {"upserted": len(data_list), "inactivated": inactivated_count}
             except Exception as e:
-                logger.error(f"{market.upper()} 股票資訊更新失敗: {e}")
+                logger.error(f"{market_norm.upper()} 股票資訊更新失敗: {e}")
                 raise e
+
+    def upsert_stock_table_tw(self, df: pd.DataFrame, scoped_markets: Optional[List[str]] = None) -> int:
+        """
+        同步更新台股詳細產業與 CFI Code 清單至 stock_table_tw（補充 stocks_tw 缺口）。
+        """
+        if df.empty:
+            return 0
+
+        required_cols = [
+            "有價證卷代號", "有價證卷名稱", "國際證卷辨識號碼(ISIN Code)",
+            "上市日", "市場別", "產業別", "CFI Code", "備註",
+        ]
+        clean_df = df.copy()
+        for col in required_cols:
+            if col not in clean_df.columns:
+                clean_df[col] = ""
+            clean_df[col] = clean_df[col].fillna("").astype(str).str.strip()
+
+        clean_df = clean_df[clean_df["有價證卷代號"] != ""].drop_duplicates(subset=["有價證卷代號"], keep="first")
+        if clean_df.empty:
+            return 0
+
+        symbols = clean_df["有價證卷代號"].tolist()
+        markets_to_clean = scoped_markets or sorted(
+            {m for m in clean_df["市場別"].tolist() if m}
+        )
+
+        with self.engine.begin() as conn:
+            # 移除本次將重寫代號或同市場舊紀錄（避免缺乏主鍵造成重複累加）
+            for idx in range(0, len(symbols), 500):
+                conn.execute(
+                    text("DELETE FROM stock_table_tw WHERE `有價證卷代號` IN :syms").bindparams(
+                        bindparam("syms", expanding=True)
+                    ),
+                    {"syms": symbols[idx:idx + 500]},
+                )
+            if markets_to_clean:
+                # 保留歷史或非目標市場，僅更新本次有完整清單覆蓋之市場別
+                pass
+
+            max_idx_row = conn.execute(text("SELECT COALESCE(MAX(`index`), 0) FROM stock_table_tw")).fetchone()
+            start_idx = int(max_idx_row[0] or 0) + 1 if max_idx_row else 1
+
+            insert_sql = text("""
+                INSERT INTO stock_table_tw (
+                    `index`, `有價證卷代號`, `有價證卷名稱`, `國際證卷辨識號碼(ISIN Code)`,
+                    `上市日`, `市場別`, `產業別`, `CFI Code`, `備註`
+                ) VALUES (
+                    :row_idx, :sym, :name, :isin, :listed_date, :market_type, :industry, :cfi_code, :note
+                )
+            """)
+            payload = []
+            for offset, row in enumerate(clean_df.to_dict("records")):
+                payload.append({
+                    "row_idx": start_idx + offset,
+                    "sym": row["有價證卷代號"],
+                    "name": row["有價證卷名稱"],
+                    "isin": row["國際證卷辨識號碼(ISIN Code)"],
+                    "listed_date": row["上市日"],
+                    "market_type": row["市場別"],
+                    "industry": row["產業別"],
+                    "cfi_code": row["CFI Code"],
+                    "note": row["備註"],
+                })
+
+            for idx in range(0, len(payload), 200):
+                conn.execute(insert_sql, payload[idx:idx + 200])
+
+        logger.info(f"stock_table_tw 詳細清單更新完成：寫入 {len(payload)} 筆")
+        return len(payload)
 
     def save_sentiment_embeddings(self, symbol: str, daily_embeddings: Dict[Any, Any]) -> None:
         """儲存語義向量到快取表 (Stock Sentiment Embeddings)"""

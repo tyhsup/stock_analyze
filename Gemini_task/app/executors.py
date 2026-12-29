@@ -138,15 +138,21 @@ def execute_us_investor(remarks: str = None):
                 with manager.sql_op.engine.connect() as conn:
                     rows = conn.execute(
                         text("""
-                            SELECT number
-                            FROM stock_cost_us
-                            WHERE Date >= DATE_SUB((SELECT MAX(Date) FROM stock_cost_us), INTERVAL 10 DAY)
-                            GROUP BY number
-                            ORDER BY SUM(Close * Volume) DESC
+                            SELECT u.symbol
+                            FROM stocks_us u
+                            LEFT JOIN (
+                                SELECT number, SUM(Close * Volume) AS dollar_vol
+                                FROM stock_cost_us
+                                WHERE Date >= DATE_SUB((SELECT MAX(Date) FROM stock_cost_us), INTERVAL 10 DAY)
+                                GROUP BY number
+                            ) c ON c.number = u.symbol
+                            WHERE u.status = 'active'
+                              AND u.asset_type = 'stock'
+                            ORDER BY COALESCE(c.dollar_vol, 0) DESC, u.symbol ASC
                             LIMIT 20
                         """)
                     ).fetchall()
-                    tickers = [str(r[0]).strip().upper() for r in rows if r[0]]
+                    tickers = [str(r[0]).strip().upper() for r in rows if r and r[0]]
             except Exception as e_q:
                 logger.warning(f"查詢活躍美股清單失敗，回退預設清單: {e_q}")
             if not tickers:
@@ -222,97 +228,183 @@ def execute_us_stock_price_only(remarks: str = None):
     """
     execute_us_stock_cost(remarks)
 
-def execute_tw_listed_list_update(remarks: str = None):
+TW_ISIN_CATEGORY_MAP = {
+    "股票": "stock",
+    "特別股": "preferred",
+    "創新板": "innovation",
+    "ETF": "etf",
+    "臺灣存託憑證(TDR)": "tdr",
+}
+
+
+def _sync_tw_isin_market_list(url: str, market_code: str, market_label: str) -> dict:
     """
-    台灣上市公司清單更新任務執行器
+    共用台股上市／上櫃 ISIN 清單同步引擎：
+    1. 使用 http_security.safe_http_get 透過 SSRF 白名單與 TLS 驗證取得官方資料。
+    2. 涵蓋普通股、特別股、創新板、ETF 與 TDR 並分類 asset_type，啟用達安全門檻之軟下市標記。
+    3. 同步擷取完整 7 欄更新 stock_table_tw（補齊產業別與 CFI Code）。
     """
-    logger.info("開始更新台灣上市公司清單...")
-    from stock_Django.mySQL_OP import OP_Fun
-    import requests
     import pandas as pd
     from io import StringIO
-    
+    from stock_Django.mySQL_OP import OP_Fun
+    from stock_Django.http_security import safe_http_get
+
     op = OP_Fun()
-    url = "https://isin.twse.com.tw/isin/C_public.jsp?strMode=2"
-    res = requests.get(url, timeout=15)
-    res.encoding = 'big5'
-    
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+    }
+    res = safe_http_get(url, headers=headers, timeout=(5, 20))
+    res.raise_for_status()
+    res.encoding = "big5"
+
     dfs = pd.read_html(StringIO(res.text))
     if not dfs:
-        raise Exception("無法讀取 HTML 表格")
-    df = dfs[0]
-    df.columns = df.iloc[0]
-    df = df.iloc[1:]
-    
+        raise Exception(f"無法讀取台灣{market_label}公司 HTML 表格")
+
+    raw_df = dfs[0]
+    header_vals = [str(x).strip() for x in raw_df.iloc[0].tolist()]
+    body_df = raw_df.iloc[1:].copy()
+    body_df.columns = header_vals
+
     all_stocks = []
+    detail_rows = []
     current_type = ""
-    for _, row in df.iterrows():
-        val = str(row['有價證券代號及名稱'])
-        if "　" not in val and len(val) > 0:
-            current_type = val
-        elif current_type == "股票" and "　" in val:
-            symbol, name = val.split("　", 1)
-            all_stocks.append({"symbol": symbol, "name": name, "market": "sii"})
-            
-    if all_stocks:
-        op.upsert_stocks_info(pd.DataFrame(all_stocks), market='tw')
-        logger.info(f"更新台灣上市公司成功，共 {len(all_stocks)} 筆")
-    else:
-        raise Exception("未找到任何台灣上市公司資料")
+
+    for _, row in body_df.iterrows():
+        raw_val = str(row.iloc[0]).strip()
+        if "\u3000" not in raw_val:
+            if raw_val and raw_val.lower() != "nan":
+                current_type = "".join(raw_val.split())
+            continue
+
+        asset_type = TW_ISIN_CATEGORY_MAP.get(current_type)
+        if not asset_type:
+            continue
+
+        symbol, name = [part.strip() for part in raw_val.split("\u3000", 1)]
+        if not symbol or symbol == "有價證券代號":
+            continue
+
+        all_stocks.append({
+            "symbol": symbol,
+            "name": name[:100],
+            "market": market_code,
+            "status": "active",
+            "asset_type": asset_type,
+        })
+
+        isin_code = str(row.iloc[1]).strip() if len(row) > 1 else ""
+        listed_date = str(row.iloc[2]).strip() if len(row) > 2 else ""
+        mkt_desc = str(row.iloc[3]).strip() if len(row) > 3 else ""
+        industry = str(row.iloc[4]).strip() if len(row) > 4 else ""
+        cfi_code = str(row.iloc[5]).strip() if len(row) > 5 else ""
+        note = str(row.iloc[6]).strip() if len(row) > 6 else ""
+        detail_rows.append({
+            "有價證卷代號": symbol,
+            "有價證卷名稱": name,
+            "國際證卷辨識號碼(ISIN Code)": "" if isin_code.lower() == "nan" else isin_code,
+            "上市日": "" if listed_date.lower() == "nan" else listed_date,
+            "市場別": market_label if mkt_desc.lower() == "nan" or not mkt_desc else mkt_desc,
+            "產業別": "" if industry.lower() == "nan" else industry,
+            "CFI Code": "" if cfi_code.lower() == "nan" else cfi_code,
+            "備註": "" if note.lower() == "nan" else note,
+        })
+
+    if not all_stocks:
+        raise Exception(f"未找到任何台灣{market_label}公司資料")
+
+    summary = op.upsert_stocks_info(
+        pd.DataFrame(all_stocks),
+        market="tw",
+        mark_missing_inactive=True,
+        min_expected_count=500,
+        scoped_market_filter=market_code,
+    )
+    detail_count = op.upsert_stock_table_tw(pd.DataFrame(detail_rows))
+    logger.info(
+        f"更新台灣{market_label}清單成功：stocks_tw 寫入 {summary['upserted']} 筆"
+        f"（軟下市 {summary['inactivated']} 筆），stock_table_tw 更新 {detail_count} 筆"
+    )
+    return {**summary, "stock_table_tw_updated": detail_count}
+
+
+def execute_tw_listed_list_update(remarks: str = None):
+    """
+    台灣上市公司清單更新任務執行器（含 ETF/特別股/創新板/TDR、stock_table_tw 與軟下市標記）
+    """
+    def _task():
+        logger.info("開始更新台灣上市公司清單...")
+        return _sync_tw_isin_market_list(
+            url="https://isin.twse.com.tw/isin/C_public.jsp?strMode=2",
+            market_code="sii",
+            market_label="上市",
+        )
+
+    return _healing_scheduler.execute_with_healing(_task)
+
 
 def execute_tw_otc_list_update(remarks: str = None):
     """
-    台灣上櫃公司清單更新任務執行器
+    台灣上櫃公司清單更新任務執行器（含 ETF/特別股、stock_table_tw 與軟下市標記）
     """
-    logger.info("開始更新台灣上櫃公司清單...")
-    from stock_Django.mySQL_OP import OP_Fun
-    import requests
-    import pandas as pd
-    from io import StringIO
-    
-    op = OP_Fun()
-    url = "https://isin.twse.com.tw/isin/C_public.jsp?strMode=4"
-    res = requests.get(url, timeout=15)
-    res.encoding = 'big5'
-    
-    dfs = pd.read_html(StringIO(res.text))
-    if not dfs:
-        raise Exception("無法讀取 HTML 表格")
-    df = dfs[0]
-    df.columns = df.iloc[0]
-    df = df.iloc[1:]
-    
-    all_stocks = []
-    current_type = ""
-    for _, row in df.iterrows():
-        val = str(row['有價證券代號及名稱'])
-        if "　" not in val and len(val) > 0:
-            current_type = val
-        elif current_type == "股票" and "　" in val:
-            symbol, name = val.split("　", 1)
-            all_stocks.append({"symbol": symbol, "name": name, "market": "otc"})
-            
-    if all_stocks:
-        op.upsert_stocks_info(pd.DataFrame(all_stocks), market='tw')
-        logger.info(f"更新台灣上櫃公司成功，共 {len(all_stocks)} 筆")
-    else:
-        raise Exception("未找到任何台灣上櫃公司資料")
+    def _task():
+        logger.info("開始更新台灣上櫃公司清單...")
+        return _sync_tw_isin_market_list(
+            url="https://isin.twse.com.tw/isin/C_public.jsp?strMode=4",
+            market_code="otc",
+            market_label="上櫃",
+        )
+
+    return _healing_scheduler.execute_with_healing(_task)
+
 
 def execute_us_stock_list_update(remarks: str = None):
     """
-    美國上市公司清單更新任務執行器
+    美國上市公司清單更新任務執行器（含 SEC 安全連線、衍生代碼分類、軟下市暨低頻 Metadata 補充）
     """
-    logger.info("開始更新美國上市公司清單...")
-    from stock_Django.mySQL_OP import OP_Fun
-    from stock_Django.scraper_us import get_us_stock_list
-    
-    op = OP_Fun()
-    us_stocks = get_us_stock_list()
-    if not us_stocks.empty:
-        op.upsert_stocks_info(us_stocks, market='us')
-        logger.info(f"更新美國上市公司成功，共 {len(us_stocks)} 筆")
-    else:
-        raise Exception("未找到任何美國上市公司資料")
+    def _task():
+        logger.info("開始更新美國上市公司清單...")
+        from stock_Django.mySQL_OP import OP_Fun
+        from stock_Django.scraper_us import get_us_stock_list
+
+        op = OP_Fun()
+        us_stocks = get_us_stock_list()
+        if us_stocks.empty:
+            raise Exception("未找到任何美國上市公司資料")
+
+        summary = op.upsert_stocks_info(
+            us_stocks,
+            market='us',
+            mark_missing_inactive=True,
+            min_expected_count=3000,
+        )
+        logger.info(
+            f"更新美國上市公司成功：寫入 {summary['upserted']} 筆，軟下市標記 {summary['inactivated']} 筆"
+        )
+        try:
+            from stock_Django.metadata_enrichment import MetadataEnricher
+            meta_res = MetadataEnricher().enrich_us_stocks(limit=30)
+            logger.info(f"順帶補充美股 stock_metadata 完成: {meta_res}")
+        except Exception as meta_err:
+            logger.warning(f"順帶補充美股 metadata 失敗 (不中斷清單任務): {meta_err}")
+        return summary
+
+    return _healing_scheduler.execute_with_healing(_task)
+
+
+def execute_us_metadata_enrichment(remarks: str = None):
+    """美股產業與市值元資料 (stock_metadata) 限速增量補充執行器。"""
+    def _task():
+        from stock_Django.metadata_enrichment import MetadataEnricher
+        limit = 60
+        if remarks and str(remarks).strip().isdigit():
+            limit = max(1, min(int(str(remarks).strip()), 300))
+        res = MetadataEnricher().enrich_us_stocks(limit=limit)
+        logger.info(f"[Metadata] 美股產業資訊補充結果: {res}")
+        return res
+
+    return _healing_scheduler.execute_with_healing(_task)
 
 def execute_sync_notebooklm(remarks: str = None):
     """
@@ -947,8 +1039,9 @@ def _is_tw_fundamental_ticker(ticker: str) -> bool:
 def _select_stale_fundamental_symbols(engine, market: str, limit: int = 15) -> list:
     """
     自本機資料庫挑選出缺失或較久未更新季報的活躍追蹤個股清單（依缺失/舊季優先排序）。
+    採用索引 EXISTS / 批次檢核，避免對 2,000 萬筆等級財報表進行全表 GROUP BY 掃描。
     """
-    from sqlalchemy import text
+    from sqlalchemy import bindparam, text
 
     market_norm = (market or "tw").strip().lower()
     safe_limit = max(1, min(int(limit), 50))
@@ -957,47 +1050,122 @@ def _select_stale_fundamental_symbols(engine, market: str, limit: int = 15) -> l
     try:
         with engine.connect() as conn:
             if market_norm == "tw":
+                # 優先挑選尚無任何財報紀錄之活躍台股（走 idx_unique_item 索引 Not exists，毫秒級回傳）
                 rows = conn.execute(
                     text("""
-                        SELECT c.clean_sym
-                        FROM (
-                            SELECT DISTINCT REPLACE(REPLACE(UPPER(number), '.TWO', ''), '.TW', '') AS clean_sym
-                            FROM stock_cost
-                            WHERE Date >= DATE_SUB((SELECT MAX(Date) FROM stock_cost), INTERVAL 14 DAY)
-                        ) c
-                        LEFT JOIN (
-                            SELECT symbol, MAX(year * 10 + quarter) AS latest_q
-                            FROM financial_raw_tw
-                            GROUP BY symbol
-                        ) f ON c.clean_sym = f.symbol
-                        WHERE c.clean_sym REGEXP '^[1-9][0-9]{3}$'
-                        ORDER BY COALESCE(f.latest_q, 0) ASC, c.clean_sym ASC
+                        SELECT s.symbol
+                        FROM stocks_tw s
+                        WHERE s.status = 'active'
+                          AND s.asset_type IN ('stock', 'innovation')
+                          AND s.symbol REGEXP '^[1-9][0-9]{3}$'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM financial_raw_tw r WHERE r.symbol = s.symbol
+                          )
+                        ORDER BY s.symbol ASC
                         LIMIT :lim
                     """),
                     {"lim": safe_limit},
                 ).fetchall()
                 symbols = [str(r[0]).strip() for r in rows if r and r[0]]
-            else:
-                rows = conn.execute(
-                    text("""
-                        SELECT c.clean_sym
-                        FROM (
-                            SELECT DISTINCT UPPER(number) AS clean_sym
-                            FROM stock_cost_us
-                            WHERE Date >= DATE_SUB((SELECT MAX(Date) FROM stock_cost_us), INTERVAL 14 DAY)
-                        ) c
-                        LEFT JOIN (
+
+                if len(symbols) < safe_limit:
+                    cand_rows = conn.execute(
+                        text("""
+                            SELECT s.symbol
+                            FROM stocks_tw s
+                            LEFT JOIN stock_metrics m ON m.symbol = s.symbol AND m.market = 'tw'
+                            WHERE s.status = 'active'
+                              AND s.asset_type IN ('stock', 'innovation')
+                              AND s.symbol REGEXP '^[1-9][0-9]{3}$'
+                            ORDER BY COALESCE(m.updated_at, '1970-01-01') ASC, s.symbol ASC
+                            LIMIT :cand_lim
+                        """),
+                        {"cand_lim": safe_limit * 5},
+                    ).fetchall()
+                    candidates = [str(r[0]).strip() for r in cand_rows if r and r[0] and str(r[0]).strip() not in symbols]
+                    if candidates:
+                        q_stmt = text("""
                             SELECT symbol, MAX(year * 10 + quarter) AS latest_q
-                            FROM financial_raw_us
+                            FROM financial_raw_tw
+                            WHERE symbol IN :syms
                             GROUP BY symbol
-                        ) f ON c.clean_sym = f.symbol
-                        WHERE c.clean_sym REGEXP '^[A-Z]{1,5}([.-][A-Z]{1,2})?$'
-                        ORDER BY COALESCE(f.latest_q, 0) ASC, c.clean_sym ASC
+                        """).bindparams(bindparam("syms", expanding=True))
+                        q_map = {str(r[0]).strip(): int(r[1] or 0) for r in conn.execute(q_stmt, {"syms": candidates}).fetchall()}
+                        candidates.sort(key=lambda sym: (q_map.get(sym, 0), sym))
+                        symbols.extend(candidates[: safe_limit - len(symbols)])
+            else:
+                # 美股優先 1：同時缺少 XBRL 與 Raw 季報之活躍股票
+                rows_both = conn.execute(
+                    text("""
+                        SELECT s.symbol
+                        FROM stocks_us s
+                        WHERE s.status = 'active'
+                          AND s.asset_type = 'stock'
+                          AND s.symbol REGEXP '^[A-Z]{1,5}([.-][A-Z]{1,2})?$'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM sec_financial_xbrl x WHERE x.ticker = s.symbol
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM financial_raw_us r WHERE r.symbol = s.symbol
+                          )
+                        ORDER BY s.symbol ASC
                         LIMIT :lim
                     """),
                     {"lim": safe_limit},
                 ).fetchall()
-                symbols = [str(r[0]).strip().upper() for r in rows if r and r[0]]
+                symbols = [str(r[0]).strip().upper() for r in rows_both if r and r[0]]
+
+                # 美股優先 2：尚無 sec_financial_xbrl 之活躍股票
+                if len(symbols) < safe_limit:
+                    rem = safe_limit - len(symbols)
+                    rows_xbrl = conn.execute(
+                        text("""
+                            SELECT s.symbol
+                            FROM stocks_us s
+                            WHERE s.status = 'active'
+                              AND s.asset_type = 'stock'
+                              AND s.symbol REGEXP '^[A-Z]{1,5}([.-][A-Z]{1,2})?$'
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM sec_financial_xbrl x WHERE x.ticker = s.symbol
+                              )
+                            ORDER BY s.symbol ASC
+                            LIMIT :lim
+                        """),
+                        {"lim": rem + len(symbols)},
+                    ).fetchall()
+                    for r in rows_xbrl:
+                        sym = str(r[0]).strip().upper() if r and r[0] else ""
+                        if sym and sym not in symbols:
+                            symbols.append(sym)
+                            if len(symbols) >= safe_limit:
+                                break
+
+                # 美股優先 3：依指標更新時間取有限候選窗口再查季報新舊，避免 2,000 萬筆全表掃描
+                if len(symbols) < safe_limit:
+                    cand_rows = conn.execute(
+                        text("""
+                            SELECT s.symbol
+                            FROM stocks_us s
+                            LEFT JOIN stock_metrics m ON m.symbol = s.symbol AND m.market = 'us'
+                            WHERE s.status = 'active'
+                              AND s.asset_type = 'stock'
+                              AND s.symbol REGEXP '^[A-Z]{1,5}([.-][A-Z]{1,2})?$'
+                            ORDER BY COALESCE(m.updated_at, '1970-01-01') ASC, s.symbol ASC
+                            LIMIT :cand_lim
+                        """),
+                        {"cand_lim": safe_limit * 5},
+                    ).fetchall()
+                    candidates = [str(r[0]).strip().upper() for r in cand_rows if r and r[0] and str(r[0]).strip().upper() not in symbols]
+                    if candidates:
+                        q_stmt = text("""
+                            SELECT symbol, MAX(year * 10 + quarter) AS latest_q
+                            FROM financial_raw_us
+                            WHERE symbol IN :syms
+                            GROUP BY symbol
+                        """).bindparams(bindparam("syms", expanding=True))
+                        q_map = {str(r[0]).strip().upper(): int(r[1] or 0) for r in conn.execute(q_stmt, {"syms": candidates}).fetchall()}
+                        candidates.sort(key=lambda sym: (q_map.get(sym, 0), sym))
+                        symbols.extend(candidates[: safe_limit - len(symbols)])
     except Exception as exc:
         logger.warning(f"[Fundamental] 查詢 {market_norm.upper()} 待更新清單失敗，啟用保底清單: {exc}")
 
@@ -1231,6 +1399,7 @@ EXECUTORS = {
     "tw_listed_list_update": execute_tw_listed_list_update,
     "tw_otc_list_update": execute_tw_otc_list_update,
     "us_stock_list_update": execute_us_stock_list_update,
+    "us_metadata_enrichment": execute_us_metadata_enrichment,
     "sync_notebooklm": execute_sync_notebooklm,
     "update_macro_data": execute_update_macro_data,
     "update_macro_data_us": lambda remarks=None: execute_update_macro_data(remarks="us"),

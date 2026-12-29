@@ -77,6 +77,8 @@ _INJECTION_PATTERNS = (
 
 DEFAULT_HTTP_TIMEOUT: Tuple[int, int] = (5, 20)
 DEFAULT_MAX_RESPONSE_BYTES: int = 20 * 1024 * 1024  # 20 MB 防記憶體耗盡上限
+YFINANCE_429_COOLDOWN_KEY: str = "lock:cooldown:yfinance_429"
+YFINANCE_429_DEFAULT_TTL: int = 300
 
 
 class UnsafeURLError(ValueError):
@@ -437,3 +439,87 @@ def json_safe_value(val: Any, round_digits: int = 4) -> Any:
     if isinstance(val, (list, tuple)):
         return [json_safe_value(x, round_digits=round_digits) for x in val]
     return str(val)
+
+
+def get_shared_redis_client():
+    """取得跨容器共用之 Redis 連線實例，連線失敗時安全回傳 None。"""
+    try:
+        import os
+        import redis
+        broker_url = None
+        try:
+            from django.conf import settings
+            if settings.configured:
+                broker_url = getattr(settings, "CELERY_BROKER_URL", None)
+        except Exception:
+            pass
+        if not broker_url:
+            broker_url = os.getenv("CELERY_BROKER_URL", "redis://127.0.0.1:6379/0")
+        client = redis.Redis.from_url(broker_url, socket_timeout=2, socket_connect_timeout=2)
+        client.ping()
+        return client
+    except Exception:
+        return None
+
+
+def _get_local_429_lock_path():
+    """回傳本機檔案系統備援 429 冷卻旗標路徑。"""
+    import tempfile
+    from pathlib import Path
+    return Path(tempfile.gettempdir()) / "stock_cost_yf_429.lock"
+
+
+def is_yfinance_cooldown_active(cooldown_seconds: int = YFINANCE_429_DEFAULT_TTL) -> bool:
+    """檢查是否處於跨容器共享之 Yahoo Finance 429 全域冷卻期間。"""
+    client = get_shared_redis_client()
+    if client is not None:
+        try:
+            # Redis 可用時以跨容器單一狀態為準，避免殘留本機鎖定檔造成誤判
+            return bool(client.get(YFINANCE_429_COOLDOWN_KEY))
+        except Exception:
+            pass
+
+    lock_path = _get_local_429_lock_path()
+    try:
+        if lock_path.exists():
+            import time
+            if time.time() - lock_path.stat().st_mtime < max(30, int(cooldown_seconds)):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def trigger_yfinance_cooldown(ttl_seconds: int = YFINANCE_429_DEFAULT_TTL, reason: str = "429") -> None:
+    """寫入跨容器 Redis 之 Yahoo Finance 429 全域冷卻旗標，Redis 不可用時退回本機鎖定檔。"""
+    safe_ttl = max(30, int(ttl_seconds))
+    client = get_shared_redis_client()
+    if client is not None:
+        try:
+            client.set(YFINANCE_429_COOLDOWN_KEY, str(reason or "429")[:64], ex=safe_ttl)
+            return
+        except Exception:
+            pass
+
+    lock_path = _get_local_429_lock_path()
+    try:
+        import time
+        lock_path.write_text(str(time.time()), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def clear_yfinance_cooldown() -> None:
+    """清除 Yahoo Finance 429 冷卻旗標（供測試與手動復原使用）。"""
+    client = get_shared_redis_client()
+    if client is not None:
+        try:
+            client.delete(YFINANCE_429_COOLDOWN_KEY)
+        except Exception:
+            pass
+    lock_path = _get_local_429_lock_path()
+    try:
+        if lock_path.exists():
+            lock_path.unlink()
+    except Exception:
+        pass

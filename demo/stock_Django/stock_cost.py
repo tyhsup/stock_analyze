@@ -1,6 +1,13 @@
 import pandas as pd
 import yfinance as yf
-from .http_security import create_secure_curl_session, create_secure_requests_session, get_tls_ca_bundle, safe_http_get
+from .http_security import (
+    create_secure_curl_session,
+    create_secure_requests_session,
+    get_tls_ca_bundle,
+    is_yfinance_cooldown_active,
+    safe_http_get,
+    trigger_yfinance_cooldown,
+)
 from datetime import datetime, timedelta, date
 import time
 import random
@@ -109,22 +116,13 @@ class StockCostManager:
             pass
 
     def _check_global_cooling(self) -> bool:
-        """檢查是否有全域 429 冷卻鎖存在 (跨 Worker 協查)。"""
-        if self._lock_path.exists():
-            # 檢查鎖定檔案的修改時間，若在 5 分鐘內則視為冷卻中
-            mtime = self._lock_path.stat().st_mtime
-            if time.time() - mtime < 300: # 5 分鐘冷卻期
-                return True
-        return False
+        """檢查是否有跨容器全域 429 冷卻鎖存在 (Redis + 本機鎖)。"""
+        return is_yfinance_cooldown_active(cooldown_seconds=300)
 
     def _set_global_cooling(self) -> None:
-        """設置全域冷卻標記。"""
-        try:
-            with open(self._lock_path, 'w') as f:
-                f.write(str(time.time()))
-            logger.warning(f"已設置全域 429 冷卻鎖: {self._lock_path}")
-        except Exception as e:
-            logger.error(f"設置全域冷卻鎖失敗: {e}")
+        """設置跨容器全域 429 冷卻標記 (300 秒)。"""
+        trigger_yfinance_cooldown(ttl_seconds=300, reason="stock_cost_429")
+        logger.warning("已設置跨容器全域 yfinance 429 冷卻鎖 (300s)")
 
     def _rotate_user_agent(self) -> None:
         """輪替 Session 的 User-Agent 以規避單一指紋封鎖。"""
@@ -133,16 +131,16 @@ class StockCostManager:
         logger.info(f"已輪替 User-Agent: {ua[:30]}...")
 
     def _is_otc_stock(self, code: str) -> bool:
-        """查詢資料庫判斷代碼是否為上櫃股票。
-
-        Args:
-            code: 純數字股票代碼。
-
-        Returns:
-            True 表示上櫃(.TWO)，False 表示上市(.TW)。
-        """
+        """優先查詢 stocks_tw 主表判定是否為上櫃股票，缺漏時回退查詢 stock_cost。"""
         try:
             with self.sql.engine.connect() as conn:
+                row = conn.execute(
+                    text("SELECT market FROM stocks_tw WHERE symbol = :sym LIMIT 1"),
+                    {'sym': str(code).strip().upper()}
+                ).fetchone()
+                if row and row[0]:
+                    return str(row[0]).strip().lower() in ('otc', 'two')
+
                 result = conn.execute(
                     text("SELECT COUNT(*) FROM stock_cost WHERE number = :num"),
                     {'num': f"{code}.TWO"}
@@ -249,49 +247,74 @@ class StockCostManager:
             logger.warning(f"Fast Scraping 失敗 ({url}): {e}")
             return []
 
-    def fetch_all_tw_stock_list(self) -> List[Dict[str, str]]:
-        """抓取上市 (strMode=2) 與 上櫃 (strMode=4) 股票清單。
-        具備自動降級機制：優先使用 Fast Method，失敗則切換至 Selenium。
+    def fetch_all_tw_stock_list(self, force_remote: bool = False) -> List[Dict[str, str]]:
         """
-        logger.info("正在獲取台股清單 (採用 Fast/Local Fallback 模式)...")
-        
+        獲取全台灣股票清單，優先以本地活躍清單 stocks_tw (status='active') 作為單一真理來源；
+        若本地清單為空、過期 (>14 天) 或指定 force_remote=True，才抓取 ISIN 並回寫 stocks_tw。
+        """
+        all_stocks = []
+        if not force_remote:
+            try:
+                with self.sql.engine.connect() as conn:
+                    fresh_check = conn.execute(
+                        text("""
+                            SELECT COUNT(*), MAX(last_updated)
+                            FROM stocks_tw
+                            WHERE status = 'active'
+                        """)
+                    ).fetchone()
+                    active_cnt = int(fresh_check[0] or 0) if fresh_check else 0
+                    max_updated = fresh_check[1] if fresh_check else None
+                    is_fresh = False
+                    if active_cnt >= 1000 and max_updated is not None:
+                        max_dt = pd.to_datetime(max_updated).to_pydatetime().replace(tzinfo=None)
+                        if (datetime.now() - max_dt).days <= 14:
+                            is_fresh = True
+
+                    if is_fresh:
+                        db_df = pd.read_sql(
+                            text("SELECT symbol, name, market FROM stocks_tw WHERE status = 'active'"),
+                            conn,
+                        )
+                        for _, row in db_df.iterrows():
+                            sym = str(row['symbol']).strip()
+                            mkt = str(row['market']).strip()
+                            nm = str(row['name'] or '').strip()
+                            suffix = ".TWO" if mkt.lower() in ("otc", "two") else ".TW"
+                            all_stocks.append({"code": sym, "name": nm, "suffix": suffix, "market": mkt})
+                        logger.info(f"已優先從活躍公司清單 stocks_tw 載入 {len(all_stocks)} 支台股清單")
+                        return all_stocks
+            except Exception as e_db:
+                logger.warning(f"優先讀取本地 stocks_tw 失敗，轉向外部 ISIN 抓取: {e_db}")
+
+        logger.info("正在從 TWSE/TPEx ISIN 抓取台股最新清單...")
         listed_url = 'https://isin.twse.com.tw/isin/C_public.jsp?strMode=2'
         otc_url = 'https://isin.twse.com.tw/isin/C_public.jsp?strMode=4'
-        
-        # 1. 嘗試快速抓取
-        listed_codes = self._scrape_stock_codes_fast(listed_url)
-        if not listed_codes:
-            logger.info("Fast Scraping 失敗，降級使用 Selenium 抓取上市清單...")
-            listed_codes = self._scrape_stock_codes(listed_url)
-        
-        otc_codes = self._scrape_stock_codes_fast(otc_url)
-        if not otc_codes:
-            logger.info("Fast Scraping 失敗，降級使用 Selenium 抓取上櫃清單...")
-            otc_codes = self._scrape_stock_codes(otc_url)
-            
-        all_stocks = []
+
+        listed_codes = self._scrape_stock_codes_fast(listed_url) or self._scrape_stock_codes(listed_url)
+        otc_codes = self._scrape_stock_codes_fast(otc_url) or self._scrape_stock_codes(otc_url)
+
         for code, name in listed_codes:
             all_stocks.append({"code": str(code).strip(), "name": str(name).strip(), "suffix": ".TW", "market": "sii"})
         for code, name in otc_codes:
             all_stocks.append({"code": str(code).strip(), "name": str(name).strip(), "suffix": ".TWO", "market": "otc"})
-            
-        # 若外部抓取皆為空 (如 ISIN 網路逾時或容器內無瀏覽器)，自動回退查詢本地 stocks_tw
+
         if not all_stocks:
             logger.warning("外部清單抓取皆無回傳，啟動資料庫本地 stocks_tw 回退機制...")
             try:
-                db_query = "SELECT symbol, name, market FROM stocks_tw"
+                db_query = "SELECT symbol, name, market FROM stocks_tw WHERE status = 'active'"
                 with self.sql.engine.connect() as conn:
                     db_df = pd.read_sql(text(db_query), conn)
                     for _, row in db_df.iterrows():
                         sym = str(row['symbol']).strip()
                         mkt = str(row['market']).strip()
-                        nm = str(row['name']).strip()
+                        nm = str(row['name'] or '').strip()
                         suffix = ".TWO" if mkt.lower() in ("otc", "two") else ".TW"
                         all_stocks.append({"code": sym, "name": nm, "suffix": suffix, "market": mkt})
                 logger.info(f"已從本地資料庫 stocks_tw 載入 {len(all_stocks)} 支股票清單")
             except Exception as e_db:
                 logger.error(f"從本地資料庫載入股票清單失敗: {e_db}")
-            
+
         return all_stocks
 
     def fetch_latest_stock_list(self):
@@ -347,11 +370,10 @@ class StockCostManager:
         Returns:
             pd.DataFrame: 抓取到的股價資料。
         """
-        # 0. 檢查全域冷卻標記 (跨進程協調)
+        # 0. 若已在全域冷卻狀態，直接避開 Yahoo Finance（降低連帶封鎖風險）
         if self._check_global_cooling():
-            wait_jitter = random.uniform(5, 10)
-            logger.info(f"系統處於全域 429 冷卻中，等待 {wait_jitter:.1f}s 後再試...")
-            time.sleep(wait_jitter)
+            logger.warning(f"系統處於全域 429 冷卻中，跳過本次 Yahoo Finance 抓取 {tickers[:3]}")
+            return pd.DataFrame()
 
         # 1. 嘗試 yfinance (優先使用持久化 session)
         try:
@@ -676,42 +698,57 @@ class StockCostManager:
             await asyncio.gather(*chunk)
 
     async def _update_us_cost_async(self):
-        """[Async] 批量更新美股股價"""
-        query = "SELECT symbol FROM stocks_us"
+        """[Async] 批量更新活躍正規美股股價 (過濾 status='active' 且 asset_type='stock' 並支援 429 熔斷)"""
+        query = "SELECT symbol FROM stocks_us WHERE status = 'active' AND asset_type = 'stock'"
         try:
             with self.sql.engine.connect() as conn:
-                us_symbols = pd.read_sql(text(query), conn)['symbol'].tolist()
-            if not us_symbols: return
-            
+                try:
+                    us_symbols = pd.read_sql(text(query), conn)['symbol'].tolist()
+                except Exception as col_err:
+                    logger.warning(f"讀取篩選欄位失敗，退回全量 stocks_us 查詢: {col_err}")
+                    us_symbols = pd.read_sql(text("SELECT symbol FROM stocks_us"), conn)['symbol'].tolist()
+            if not us_symbols:
+                return
+
             stats = self.get_stock_stats('stock_cost_us')
             new_stocks, existing_stocks = [], []
             for s in us_symbols:
-                if s not in stats: new_stocks.append(s)
+                if s not in stats:
+                    new_stocks.append(s)
                 else:
                     s_stat = stats[s]
                     days_diff = (datetime.now() - pd.to_datetime(s_stat['first_date'])).days
-                    if s_stat['row_count'] < 100 and days_diff < 365: new_stocks.append(s)
-                    else: existing_stocks.append(s)
-            
-            logger.info(f"美股分類: 全量 {len(new_stocks)} 支, 增量 {len(existing_stocks)} 支 (併發限制: 5)")
+                    if s_stat['row_count'] < 100 and days_diff < 365:
+                        new_stocks.append(s)
+                    else:
+                        existing_stocks.append(s)
+
+            logger.info(f"美股分類(active stock): 全量 {len(new_stocks)} 支, 增量 {len(existing_stocks)} 支 (併發限制: 5)")
 
             tasks_new = []
             for i in range(0, len(new_stocks), 5):
-                batch = new_stocks[i : i + 5]
+                batch = new_stocks[i:i + 5]
                 tasks_new.append(self._fetch_and_upload_task(batch, 'stock_cost_us', period="max"))
             for chunk_idx in range(0, len(tasks_new), 5):
-                chunk = tasks_new[chunk_idx : chunk_idx + 5]
+                if self._check_global_cooling():
+                    logger.warning("美股全量更新觸發全域 429 熔斷，中止後續全量分塊以保護 IP 配額。")
+                    break
+                chunk = tasks_new[chunk_idx:chunk_idx + 5]
                 await asyncio.gather(*chunk)
-            
+
             tasks_exist = []
             for i in range(0, len(existing_stocks), 20):
-                batch = existing_stocks[i : i + 20]
+                batch = existing_stocks[i:i + 20]
                 min_last = min([pd.to_datetime(stats[s]['last_date']) for s in batch])
                 start_param = (min_last + timedelta(days=1)).strftime('%Y-%m-%d')
-                if pd.to_datetime(start_param).date() >= date.today(): continue
+                if pd.to_datetime(start_param).date() >= date.today():
+                    continue
                 tasks_exist.append(self._fetch_and_upload_task(batch, 'stock_cost_us', start=start_param))
             for chunk_idx in range(0, len(tasks_exist), 5):
-                chunk = tasks_exist[chunk_idx : chunk_idx + 5]
+                if self._check_global_cooling():
+                    logger.warning("美股增量更新觸發全域 429 熔斷，中止後續增量分塊以保護 IP 配額。")
+                    break
+                chunk = tasks_exist[chunk_idx:chunk_idx + 5]
                 await asyncio.gather(*chunk)
             logger.info("美股價格更新完成")
         except Exception as e:

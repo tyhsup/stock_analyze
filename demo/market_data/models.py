@@ -4,6 +4,8 @@ class StockTW(models.Model):
     symbol = models.CharField(max_length=20, primary_key=True)
     name = models.CharField(max_length=100, blank=True, null=True)
     market = models.CharField(max_length=20, blank=True, null=True)
+    status = models.CharField(max_length=20, default='active')
+    asset_type = models.CharField(max_length=30, default='stock')
     last_updated = models.DateTimeField(blank=True, null=True)
 
     class Meta:
@@ -20,6 +22,8 @@ class StockUS(models.Model):
     name = models.CharField(max_length=100, blank=True, null=True)
     market = models.CharField(max_length=20, blank=True, null=True)
     cik = models.CharField(max_length=20, blank=True, null=True)
+    status = models.CharField(max_length=20, default='active')
+    asset_type = models.CharField(max_length=30, default='stock')
     last_updated = models.DateTimeField(blank=True, null=True)
 
     class Meta:

@@ -23,9 +23,12 @@ import yfinance as yf
 
 from stock_Django.http_security import (
     create_secure_curl_session,
+    get_shared_redis_client,
+    is_yfinance_cooldown_active,
     normalize_dividend_yield_pct,
     redact_error_summary,
     safe_http_get,
+    trigger_yfinance_cooldown,
     validate_ticker_symbol,
 )
 
@@ -37,23 +40,8 @@ _refresh_lock = threading.Lock()
 
 
 def _get_redis_client():
-    """取得跨程序共用之 Redis 連線實例，若無法連線則回傳 None。"""
-    try:
-        import redis
-        broker_url = None
-        try:
-            from django.conf import settings
-            if settings.configured:
-                broker_url = getattr(settings, 'CELERY_BROKER_URL', None)
-        except Exception:
-            pass
-        if not broker_url:
-            broker_url = os.getenv('CELERY_BROKER_URL', 'redis://127.0.0.1:6379/0')
-        client = redis.Redis.from_url(broker_url, socket_timeout=2, socket_connect_timeout=2)
-        client.ping()
-        return client
-    except Exception:
-        return None
+    """取得跨程序共用之 Redis 連線實例（委由 http_security 統一管理）。"""
+    return get_shared_redis_client()
 
 
 @contextmanager
@@ -1056,13 +1044,22 @@ def upsert_stock_metrics_rows(engine, rows: list[dict]) -> int:
     return len(cleaned_rows)
 
 
-def _fetch_us_metric_from_yfinance(ticker: str, yf_session) -> Optional[dict]:
-    """透過 yfinance 取得單一美股 PE/PB/殖利率，內含 HTTP 429 頻率限制退避、單位正規化與 NaN/Inf 清洗。"""
+class _RateLimited429Error(RuntimeError):
+    """Yahoo Finance 觸發 HTTP 429 限流時用於熔斷計數之內部例外。"""
+
+
+def _fetch_us_metric_from_yfinance(ticker: str, yf_session, raise_on_429: bool = False) -> Optional[dict]:
+    """透過 yfinance 取得單一美股 PE/PB/殖利率，內含全域 429 感知、單位正規化與 NaN/Inf 清洗。"""
     from stock_Django.mySQL_OP import clean_finite_float
 
     try:
         clean_ticker = validate_ticker_symbol(ticker)
     except ValueError:
+        return None
+
+    if is_yfinance_cooldown_active():
+        if raise_on_429:
+            raise _RateLimited429Error("Yahoo Finance 處於全域 429 冷卻期間")
         return None
 
     yf_major = int(str(getattr(yf, "__version__", "1")).split(".")[0])
@@ -1086,12 +1083,15 @@ def _fetch_us_metric_from_yfinance(ticker: str, yf_session) -> Optional[dict]:
             return {"market": "us", "symbol": clean_ticker, "pe": pe, "pb": pb, "dy": dy}
         except Exception as exc:
             err_msg = str(exc).lower()
-            if ("429" in err_msg or "too many requests" in err_msg) and attempt == 0:
-                backoff = random.uniform(8.0, 15.0)
+            is_429 = ("429" in err_msg or "too many requests" in err_msg)
+            if is_429 and attempt == 0:
+                backoff = random.uniform(4.0, 8.0)
                 logger.warning(f"[Metrics] {clean_ticker} 觸發 yfinance 429 頻率限制，等待 {backoff:.1f}s 後重試...")
                 time.sleep(backoff)
                 continue
             logger.warning("Failed to fetch metrics for US ticker %s: %s", clean_ticker, redact_error_summary(exc))
+            if is_429 and raise_on_429:
+                raise _RateLimited429Error(str(exc)) from exc
             return None
     return None
 
@@ -1198,16 +1198,59 @@ def sync_single_us_metric(engine, symbol: str) -> dict:
     return {"synced": count, "metrics": metric}
 
 
-def sync_market_metrics_task(engine, market: str = "all") -> dict:
+def _select_us_metric_candidates(engine, batch_limit: int = 120) -> list[str]:
     """
-    定期同步台股（TWSE/TPEx CLI 或 OpenAPI 備援）與美股（yfinance）的最新估值指標，
-    並安全寫入 stock_metrics 資料表。支援 market='all' | 'tw' | 'us'。
+    自活躍美股公司清單 (stocks_us) 選取待更新指標之正規標的（缺指標或最久未更新者優先）。
+    若 stocks_us 尚無欄位或資料，則降級由 stock_cost_us 選取正規代號。
     """
-    from curl_cffi.requests import Session as CurlSession
+    safe_limit = max(1, min(int(batch_limit or 120), 500))
+    with engine.connect() as conn:
+        try:
+            rows = conn.execute(
+                text("""
+                    SELECT u.symbol
+                    FROM stocks_us u
+                    LEFT JOIN stock_metrics m ON m.market = 'us' AND m.symbol = u.symbol
+                    WHERE u.status = 'active'
+                      AND u.asset_type = 'stock'
+                      AND (m.updated_at IS NULL OR m.updated_at < NOW() - INTERVAL 1 DAY)
+                    ORDER BY COALESCE(m.updated_at, '1970-01-01') ASC, u.symbol ASC
+                    LIMIT :lim
+                """),
+                {"lim": safe_limit},
+            ).fetchall()
+            if rows:
+                return [str(r[0]).strip().upper() for r in rows if r and r[0]]
+        except Exception as exc:
+            logger.warning(f"[Metrics] 自 stocks_us 選取美股指標候選失敗，改由 stock_cost_us 降級: {exc}")
 
+        rows = conn.execute(
+            text("""
+                SELECT c.number
+                FROM (
+                    SELECT DISTINCT number
+                    FROM stock_cost_us
+                    WHERE number REGEXP '^[A-Z]{1,5}$'
+                    LIMIT 2000
+                ) c
+                LEFT JOIN stock_metrics m ON m.market = 'us' AND m.symbol = c.number
+                WHERE m.updated_at IS NULL OR m.updated_at < NOW() - INTERVAL 1 DAY
+                ORDER BY COALESCE(m.updated_at, '1970-01-01') ASC, c.number ASC
+                LIMIT :lim
+            """),
+            {"lim": safe_limit},
+        ).fetchall()
+        return [str(r[0]).strip().upper() for r in rows if r and r[0]]
+
+
+def sync_market_metrics_task(engine, market: str = "all", us_batch_limit: int = 120, target_us_symbols: Optional[list[str]] = None) -> dict:
+    """
+    定期同步台股（TWSE/TPEx CLI 或 OpenAPI 備援）與美股（活躍清單分批＋429 熔斷＋本地 DB 降級）的最新估值指標，
+    並分批即時寫入 stock_metrics 資料表。支援 market='all' | 'tw' | 'us'。
+    """
     market_norm = (market or "all").strip().lower()
     logger.info(f"[Metrics] Starting sync_market_metrics_task (market={market_norm})...")
-    summary = {"tw_synced": 0, "us_synced": 0, "errors": [], "skipped": False}
+    summary = {"tw_synced": 0, "us_synced": 0, "us_db_fallback": 0, "us_circuit_open": False, "errors": [], "skipped": False}
 
     with _redis_distributed_lock(f"lock:sync_market_metrics:{market_norm}", timeout=240, blocking=False) as acquired:
         if not acquired:
@@ -1257,31 +1300,69 @@ def sync_market_metrics_task(engine, market: str = "all") -> dict:
                 logger.error(f"Failed to sync TPEx metrics: {e}")
                 summary["errors"].append(f"TPEx sync error: {str(e)}")
 
-        # --- 美股 ---
+        # --- 美股 (活躍清單篩選 + 每 20 檔即時寫入 + 連續 429 跨容器熔斷 + 本地 DB 降級) ---
         if market_norm in ("all", "us"):
             try:
-                with engine.connect() as conn:
-                    # 僅獲取已載入歷史價格的活躍美股，防止大批量查詢觸發 yfinance 限流
-                    rows = conn.execute(text("SELECT DISTINCT number FROM stock_cost_us")).fetchall()
-                    us_symbols = [r[0].strip().upper() for r in rows if r[0]]
+                if target_us_symbols:
+                    us_symbols = [str(s).strip().upper() for s in target_us_symbols if str(s).strip()]
+                else:
+                    us_symbols = _select_us_metric_candidates(engine, batch_limit=us_batch_limit)
 
                 if us_symbols:
-                    logger.info(f"[Metrics] Syncing metrics for {len(us_symbols)} US stocks using yfinance...")
+                    logger.info(f"[Metrics] Syncing metrics for {len(us_symbols)} active US stocks (chunked upsert + 429 guard)...")
                     yf_session = create_secure_curl_session()
-                    us_data = []
+                    us_batch = []
+                    consecutive_429 = 0
+                    max_consecutive_429 = 3
+                    circuit_broken = is_yfinance_cooldown_active()
+
+                    if circuit_broken:
+                        summary["us_circuit_open"] = True
+                        logger.warning("[Metrics] 偵測到全域 yfinance 429 冷卻旗標，直接切換本地 DB 基本面降級計算。")
+
                     for ticker in us_symbols:
-                        metric = _fetch_us_metric_from_yfinance(ticker, yf_session)
+                        metric = None
+                        if not circuit_broken:
+                            try:
+                                metric = _fetch_us_metric_from_yfinance(ticker, yf_session, raise_on_429=True)
+                                consecutive_429 = 0
+                            except _RateLimited429Error:
+                                consecutive_429 += 1
+                                if consecutive_429 >= max_consecutive_429:
+                                    trigger_yfinance_cooldown(ttl_seconds=300, reason="metrics_consecutive_429")
+                                    circuit_broken = True
+                                    summary["us_circuit_open"] = True
+                                    logger.warning(
+                                        f"[Metrics] 連續觸發 {consecutive_429} 次 HTTP 429，"
+                                        f"已啟動 Redis 跨容器冷卻熔斷並改用本地 DB 降級推算。"
+                                    )
+
                         if not metric or (metric.get("pe") is None and metric.get("pb") is None and metric.get("dy") is None):
                             fallback_metric = _fallback_us_metric_from_db(engine, ticker)
                             if fallback_metric:
                                 metric = fallback_metric
-                        if metric:
-                            us_data.append(metric)
-                        time.sleep(random.uniform(0.6, 1.3))
+                                summary["us_db_fallback"] += 1
 
-                    written = upsert_stock_metrics_rows(engine, us_data)
-                    summary["us_synced"] += written
-                    logger.info(f"[Metrics] Synced {written} US stock metrics.")
+                        if metric:
+                            us_batch.append(metric)
+
+                        if len(us_batch) >= 20:
+                            written = upsert_stock_metrics_rows(engine, us_batch)
+                            summary["us_synced"] += written
+                            us_batch.clear()
+
+                        if not circuit_broken:
+                            time.sleep(random.uniform(0.5, 1.0))
+
+                    if us_batch:
+                        written = upsert_stock_metrics_rows(engine, us_batch)
+                        summary["us_synced"] += written
+                        us_batch.clear()
+
+                    logger.info(
+                        f"[Metrics] Synced {summary['us_synced']} US stock metrics "
+                        f"(fallback={summary['us_db_fallback']}, circuit_open={summary['us_circuit_open']})."
+                    )
             except Exception as e:
                 logger.error(f"Failed to sync US metrics: {e}")
                 summary["errors"].append(f"US sync error: {str(e)}")

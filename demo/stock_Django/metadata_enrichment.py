@@ -1,30 +1,25 @@
-import sys
-import os
-import shutil
-import certifi
+import random
+import time
 import yfinance as yf
 import pandas as pd
 import logging
 from sqlalchemy import text
 from stock_Django.mySQL_OP import OP_Fun
-
-# Fix SSL Cert path issues on Windows with non-ASCII characters
-safe_cert_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cacert.pem')
-try:
-    if not os.path.exists(safe_cert_path):
-        shutil.copy(certifi.where(), safe_cert_path)
-    os.environ['SSL_CERT_FILE'] = safe_cert_path
-    os.environ['REQUESTS_CA_BUNDLE'] = safe_cert_path
-    os.environ['CURL_CA_BUNDLE'] = safe_cert_path
-except Exception as e:
-    print(f"Warning: Could not set up safe cert path: {e}")
+from stock_Django.http_security import (
+    create_secure_curl_session,
+    is_yfinance_cooldown_active,
+    redact_error_summary,
+    trigger_yfinance_cooldown,
+    validate_ticker_symbol,
+)
 
 logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO)
+
 
 class MetadataEnricher:
     def __init__(self):
         self.sql_op = OP_Fun()
+        self.yf_session = create_secure_curl_session()
         self._init_db_table()
 
     def _init_db_table(self):
@@ -37,58 +32,105 @@ class MetadataEnricher:
                     industry VARCHAR(100),
                     market_cap BIGINT,
                     last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-                )
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """))
             logger.info("Checked/Created stock_metadata table.")
 
-    def enrich_us_stocks(self, limit=None):
-        """從 stocks_us 抓取代碼並補全 metadata"""
-        # 1. 取得所有美股代碼
-        query = "SELECT symbol FROM stocks_us"
-        if limit:
-            query += f" LIMIT {limit}"
-            
-        us_stocks = pd.read_sql(text(query), con=self.sql_op.engine)
-        if us_stocks.empty:
-            logger.warning("No US stocks found in stocks_us table.")
-            return
+    def enrich_us_stocks(self, limit: int = 50) -> dict:
+        """從活躍美股清單 stocks_us 挑選缺漏或過期標的，限速分批補全 stock_metadata。"""
+        safe_limit = max(1, min(int(limit or 50), 300))
+        summary = {"targets": 0, "updated": 0, "circuit_open": False}
 
-        symbols = us_stocks['symbol'].tolist()
-        logger.info(f"Starting enrichment for {len(symbols)} US stocks...")
+        if is_yfinance_cooldown_active():
+            logger.warning("[Metadata] 偵測到全域 yfinance 429 冷卻旗標，本次略過美股 metadata 補充。")
+            summary["circuit_open"] = True
+            return summary
+
+        query = """
+            SELECT u.symbol
+            FROM stocks_us u
+            LEFT JOIN stock_metadata m ON m.symbol = u.symbol
+            WHERE u.status = 'active'
+              AND u.asset_type = 'stock'
+              AND (m.symbol IS NULL OR m.sector IS NULL OR m.sector = '' OR m.last_updated < NOW() - INTERVAL 30 DAY)
+            ORDER BY COALESCE(m.last_updated, '1970-01-01') ASC, u.symbol ASC
+            LIMIT :lim
+        """
+        with self.sql_op.engine.connect() as conn:
+            rows = conn.execute(text(query), {"lim": safe_limit}).fetchall()
+
+        symbols = [str(r[0]).strip().upper() for r in rows if r and r[0]]
+        summary["targets"] = len(symbols)
+        if not symbols:
+            logger.info("No stale active US stocks require metadata enrichment.")
+            return summary
+
+        logger.info(f"Starting enrichment for {len(symbols)} active US stocks...")
+        batch_rows = []
+        consecutive_429 = 0
 
         for symbol in symbols:
             try:
-                # yfinance 會自動處理 session，特別是具有特定要求的 curl_cffi 版本
-                ticker = yf.Ticker(symbol)
-                info = ticker.info
-                
-                metadata = {
-                    'symbol': symbol,
-                    'sector': info.get('sector', 'Unknown'),
-                    'industry': info.get('industry', 'Unknown'),
-                    'market_cap': info.get('marketCap', 0)
-                }
-                
-                self._upsert_metadata(metadata)
-                logger.info(f"Updated metadata for {symbol}: {metadata['sector']}")
-                
-            except Exception as e:
-                logger.error(f"Failed to enrich {symbol}: {e}")
+                clean_sym = validate_ticker_symbol(symbol)
+                ticker = yf.Ticker(clean_sym, session=self.yf_session)
+                info = ticker.info or {}
+                mcap = info.get('marketCap') or 0
+                try:
+                    mcap_int = max(0, int(mcap))
+                except (TypeError, ValueError):
+                    mcap_int = 0
 
-    def _upsert_metadata(self, data):
-        """更新或插入 Metadata"""
+                batch_rows.append({
+                    'symbol': clean_sym,
+                    'sector': str(info.get('sector') or 'Unknown')[:100],
+                    'industry': str(info.get('industry') or 'Unknown')[:100],
+                    'market_cap': mcap_int,
+                })
+                consecutive_429 = 0
+
+                if len(batch_rows) >= 20:
+                    self._upsert_metadata_batch(batch_rows)
+                    summary["updated"] += len(batch_rows)
+                    batch_rows.clear()
+            except Exception as e:
+                err_msg = str(e).lower()
+                if "429" in err_msg or "too many requests" in err_msg:
+                    consecutive_429 += 1
+                    if consecutive_429 >= 3:
+                        trigger_yfinance_cooldown(ttl_seconds=300, reason="metadata_429")
+                        summary["circuit_open"] = True
+                        logger.warning("[Metadata] 連續遭遇 HTTP 429，啟動 Redis 全域熔斷並提早結束批次。")
+                        break
+                logger.warning(f"Failed to enrich {symbol}: {redact_error_summary(e)}")
+
+            time.sleep(random.uniform(0.6, 1.2))
+
+        if batch_rows:
+            self._upsert_metadata_batch(batch_rows)
+            summary["updated"] += len(batch_rows)
+
+        return summary
+
+    def _upsert_metadata_batch(self, rows: list) -> None:
+        """批次參數化寫入 stock_metadata。"""
+        if not rows:
+            return
         with self.sql_op.engine.begin() as conn:
-            sql = """
+            sql = text("""
                 INSERT INTO stock_metadata (symbol, sector, industry, market_cap)
                 VALUES (:symbol, :sector, :industry, :market_cap)
-                ON DUPLICATE KEY UPDATE 
-                    sector=VALUES(sector), 
-                    industry=VALUES(industry), 
-                    market_cap=VALUES(market_cap)
-            """
-            conn.execute(text(sql), data)
+                ON DUPLICATE KEY UPDATE
+                    sector = VALUES(sector),
+                    industry = VALUES(industry),
+                    market_cap = VALUES(market_cap)
+            """)
+            conn.execute(sql, rows)
+
+    def _upsert_metadata(self, data):
+        """相容單筆更新或插入 Metadata"""
+        self._upsert_metadata_batch([data])
+
 
 if __name__ == "__main__":
     enricher = MetadataEnricher()
-    # 第一次執行建議先測 10 檔觀察效果
     enricher.enrich_us_stocks(limit=10)
