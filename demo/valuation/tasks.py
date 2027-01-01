@@ -142,11 +142,14 @@ def calculate_valuation_chunk(self, symbols: List[str], market: str = "TW", **kw
     logger.info(f"[Celery] 開始處理分塊批次任務 ({total} 檔股票, 市場: {market}, Task ID: {self.request.id})")
 
     try:
+        calc_kwargs = dict(kwargs)
+        # 批量估值排程不得對 200 檔標的同時拉起背景爬蟲執行緒，避免 Chromium 與 429 風暴
+        calc_kwargs.setdefault("auto_refresh", False)
         for idx, sym in enumerate(symbols):
             sym = str(sym).strip().upper()
             try:
                 # 呼叫核心估值計算
-                val_res = ValuationService.calculate_valuation(ticker_symbol=sym, **kwargs)
+                val_res = ValuationService.calculate_valuation(ticker_symbol=sym, **calc_kwargs)
                 if "error" in val_res:
                     failed += 1
                     errors[sym] = str(val_res["error"])

@@ -110,16 +110,16 @@ def aggregate_stock_bundle(
     latest_price: float = 0.0
     table_name = "stock_cost" if is_tw else "stock_cost_us"
 
-    # 1. 檢查資料時效性與非同步刷新
+    # 1. 檢查資料時效性與非同步刷新（交由 trigger_refresh_if_stale 檢查行情/籌碼/財報暨冷卻鎖）
     try:
         ohlcv_fresh, ohlcv_date = check_ohlcv_freshness(service.sql_op.engine, valuation_symbol, is_tw)
         bundle["freshness"]["price_is_fresh"] = bool(ohlcv_fresh)
         bundle["freshness"]["price_last_date"] = ohlcv_date
-        if auto_refresh and not ohlcv_fresh:
+        if auto_refresh:
             triggered = trigger_refresh_if_stale(valuation_symbol, is_tw, service.sql_op.engine)
             bundle["freshness"]["refresh_triggered"] = bool(triggered)
     except Exception as exc:
-        logger.warning(f"[Aggregator] 檢查股價時效失敗 ({valuation_symbol}): {exc}")
+        logger.warning(f"[Aggregator] 檢查股價與財報時效失敗 ({valuation_symbol}): {exc}")
 
     # 2. 股價與技術指標
     try:

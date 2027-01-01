@@ -19,7 +19,8 @@ class ValuationService:
         discount_convention='end_of_year', 
         tv_method='perpetuity', 
         exit_multiple=10.0, 
-        debt_like_items=0.0
+        debt_like_items=0.0,
+        auto_refresh=True
     ):
         """
         Unified valuation entry point using internal modular components.
@@ -28,7 +29,7 @@ class ValuationService:
         ticker_symbol = ticker_symbol.upper()
         try:
             # 1. Load Financial Data
-            loader = FinancialDataLoader(ticker_symbol)
+            loader = FinancialDataLoader(ticker_symbol, auto_refresh=auto_refresh)
             if loader.is_etf:
                 from .etf_valuation import ETFValuationService
                 return ETFValuationService.calculate_etf_valuation(ticker_symbol, loader)

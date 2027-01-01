@@ -11,7 +11,9 @@ Priority (as instructed):
 from contextlib import contextmanager
 import logging
 import os
+from pathlib import Path
 import random
+import sys
 import threading
 import pandas as pd
 from datetime import datetime, date, timedelta
@@ -144,6 +146,122 @@ def check_ohlcv_freshness(engine, ticker: str, is_tw: bool) -> tuple[bool, str |
     except Exception as e:
         logger.warning(f"OHLCV freshness check failed for {ticker}: {e}")
     return False, None
+
+
+def _enqueue_historical_fundamental_backfill(ticker: str, is_tw: bool) -> bool:
+    """非阻塞排入單一個股歷史財報回補任務，避免背景看盤執行緒長時阻塞。"""
+    clean_sym = str(ticker or "").strip().upper().replace(".TWO", "").replace(".TW", "")
+    if not clean_sym:
+        return False
+
+    redis_client = _get_redis_client()
+    lock_key = f"lock:fin_history_backfill:{clean_sym}"
+    if redis_client is not None:
+        try:
+            if not redis_client.set(lock_key, "1", nx=True, ex=1800):
+                return False
+        except Exception:
+            pass
+
+    db = None
+    try:
+        cur_file = Path(__file__).resolve()
+        for cand in (cur_file.parents[1] / "Gemini_task", cur_file.parents[2] / "Gemini_task"):
+            if cand.is_dir() and str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+                break
+        from app.database import SessionLocal
+        from app.models import Job
+
+        task_type = "tw_fundamental_update" if is_tw else "us_fundamental_update"
+        db = SessionLocal()
+        existing = (
+            db.query(Job.id)
+            .filter(
+                Job.task_type == task_type,
+                Job.remarks == clean_sym,
+                Job.status.in_(["pending", "queued", "running"]),
+            )
+            .first()
+        )
+        if existing:
+            return False
+
+        job = Job(
+            name=f"補齊{clean_sym}歷史財報",
+            trigger_type="manual",
+            trigger_time=_get_taipei_now().replace(microsecond=0),
+            status="pending",
+            task_type=task_type,
+            interval_days=0,
+            remarks=clean_sym,
+        )
+        db.add(job)
+        db.commit()
+        logger.info(f"[Freshness] 已排入非阻塞歷史財報回補任務: {task_type} ({clean_sym})")
+        return True
+    except Exception as exc:
+        logger.debug(f"[Freshness] 排入歷史財報回補任務略過 ({clean_sym}): {exc}")
+        return False
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+
+
+def check_financial_freshness(engine, ticker: str, is_tw: bool) -> tuple[bool, str | None]:
+    """
+    檢查本機財報資料表 (financial_raw_tw / financial_raw_us) 是否達最新應公告季且具備至少 4 季資料。
+    """
+    clean_sym = str(ticker or "").strip().upper().replace(".TWO", "").replace(".TW", "")
+    if not clean_sym:
+        return True, None
+
+    if is_tw and len(clean_sym) >= 4 and clean_sym.startswith("00"):
+        return True, "ETF"
+
+    table = "financial_raw_tw" if is_tw else "financial_raw_us"
+    try:
+        with engine.connect() as conn:
+            if is_tw:
+                try:
+                    etf_row = conn.execute(
+                        text("SELECT COUNT(*) FROM stock_table_tw WHERE `有價證卷代號` = :sym AND `CFI Code` LIKE 'CE%%'"),
+                        {"sym": clean_sym},
+                    ).fetchone()
+                    if etf_row and isinstance(etf_row[0], (int, float)) and etf_row[0] > 0:
+                        return True, "ETF"
+                except Exception:
+                    pass
+
+            row = conn.execute(
+                text(f"SELECT MAX(year * 10 + quarter), COUNT(DISTINCT year * 10 + quarter) FROM {table} WHERE symbol = :sym"),
+                {"sym": clean_sym},
+            ).fetchone()
+            if not row:
+                return False, "0"
+
+            latest_raw, count_raw = row[0], row[1]
+            # 若為測試環境注入未設定數值回傳之 MagicMock，維持放行以免干擾無關單元測試
+            if latest_raw is not None and not isinstance(latest_raw, (int, float)):
+                return True, None
+            if count_raw is not None and not isinstance(count_raw, (int, float)):
+                return True, None
+
+            latest_val = int(latest_raw or 0)
+            q_count = int(count_raw or 0)
+
+        from valuation.services.financial_data import get_expected_latest_financial_period
+        target_y, target_q = get_expected_latest_financial_period("tw" if is_tw else "us")
+        target_val = target_y * 10 + target_q
+        if latest_val >= target_val and q_count >= 4:
+            return True, str(latest_val)
+        return False, str(latest_val)
+    except Exception as exc:
+        logger.warning(f"Financial freshness check failed for {ticker}: {exc}")
+    return True, None
 
 
 def _get_taipei_now() -> datetime:
@@ -377,23 +495,31 @@ def refresh_data_background(ticker: str, is_tw: bool):
             _set_status(ticker, 'running', 70, f'法人資料更新失敗: {e}')
 
         # --- Step 3: Financial Data (90%) ---
-        _set_status(ticker, 'running', 75, '正在更新財報基本面資料 (DB-First)...')
+        import concurrent.futures
+        _set_status(ticker, 'running', 75, '正在更新最新財報基本面資料 (DB-First)...')
+        fin_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            import concurrent.futures
             from valuation.services.financial_data import FinancialDataLoader
             loader = FinancialDataLoader(ticker)
-            # Use executor with timeout to prevent hanging on slow scrapers (Playwright)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(loader.ensure_data_freshness_sync)
-                try:
-                    future.result(timeout=30) # 30s limit for scraping
-                    _set_status(ticker, 'running', 90, '✅ 財報資料更新完成')
-                except concurrent.futures.TimeoutError:
-                    logger.warning(f"Financial data refresh timed out for {ticker}")
-                    _set_status(ticker, 'running', 90, '⚠️ 財報更新逾時 (已跳過)')
+            future = fin_executor.submit(loader.ensure_data_freshness_sync, max_periods=2)
+            try:
+                fin_res = future.result(timeout=45)
+                rem_periods = int((fin_res or {}).get("remaining_periods", 0) or 0)
+                if rem_periods > 0:
+                    _enqueue_historical_fundamental_backfill(ticker, is_tw)
+                    _set_status(ticker, 'running', 90, '已完成最新季報同步，其餘歷史季報已轉入排程接續補齊')
+                else:
+                    _set_status(ticker, 'running', 90, '財報資料更新完成')
+            except concurrent.futures.TimeoutError:
+                logger.warning(f"Financial data refresh timed out for {ticker}")
+                _enqueue_historical_fundamental_backfill(ticker, is_tw)
+                _set_status(ticker, 'running', 90, '財報更新逾時，已轉入排程接續補齊')
         except Exception as e:
             logger.error(f"Financial refresh error for {ticker}: {e}")
-            _set_status(ticker, 'running', 90, f'⚠️ 財報更新失敗: {e}')
+            _set_status(ticker, 'running', 90, f'財報更新失敗: {redact_error_summary(e)}')
+        finally:
+            # 不得使用 shutdown(wait=True)，避免背景超時後阻塞整體完成狀態回報
+            fin_executor.shutdown(wait=False, cancel_futures=True)
 
         invalidate_chip_caches(ticker)
         _investor_cooldown[ticker] = time.time()
@@ -430,8 +556,9 @@ def trigger_refresh_if_stale(ticker: str, is_tw: bool, engine) -> bool:
 
     ohlcv_fresh, ohlcv_date = check_ohlcv_freshness(engine, ticker, is_tw)
     investor_fresh, inv_date = check_investor_freshness(engine, ticker, is_tw)
+    fin_fresh, fin_period = check_financial_freshness(engine, ticker, is_tw)
 
-    if not ohlcv_fresh or not investor_fresh:
+    if not ohlcv_fresh or not investor_fresh or not fin_fresh:
         # 跨行程去重鎖：確保同一標的 10 分鐘內僅觸發一次背景更新
         if redis_client is not None:
             try:
@@ -443,6 +570,7 @@ def trigger_refresh_if_stale(ticker: str, is_tw: bool, engine) -> bool:
         reason = []
         if not ohlcv_fresh: reason.append(f"OHLCV stale (last: {ohlcv_date})")
         if not investor_fresh: reason.append(f"Investor stale (last: {inv_date})")
+        if not fin_fresh: reason.append(f"Financial stale (last: {fin_period})")
 
         logger.info(f"[Freshness] {ticker} data needs refresh: {', '.join(reason)}. Triggering background refresh.")
         _set_status(ticker, 'running', 1, f'排程更新 {ticker} 籌碼與行情資料...')

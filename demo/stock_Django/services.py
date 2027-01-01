@@ -565,7 +565,11 @@ class StockService:
                     if curr_price:
                         if is_tw:
                             clean_sym = valuation_symbol.replace('.TWO', '').replace('.TW', '')
-                            df_cap = pd.read_sql(f"SELECT amount FROM financial_raw_tw WHERE symbol='{clean_sym}' AND item_name IN ('普通股股本', '股本') ORDER BY year DESC, quarter DESC LIMIT 1", self.sql_op.engine)
+                            df_cap = pd.read_sql(
+                                text("SELECT amount FROM financial_raw_tw WHERE symbol = :sym AND item_name IN ('普通股股本', '股本') ORDER BY year DESC, quarter DESC LIMIT 1"),
+                                self.sql_op.engine,
+                                params={"sym": clean_sym},
+                            )
 
                             if not df_cap.empty:
                                 raw_amount = float(df_cap.iloc[0]['amount'])
@@ -598,7 +602,11 @@ class StockService:
                         else:
                             # US Stock Fallback
                             if not fin_summary.get('marketCap'):
-                                df_us_cap = pd.read_sql(f"SELECT amount FROM financial_raw_us WHERE symbol='{valuation_symbol}' AND item_name IN ('WeightedAverageNumberOfSharesOutstandingBasic', 'CommonStockSharesOutstanding') ORDER BY year DESC, quarter DESC LIMIT 1", self.sql_op.engine)
+                                df_us_cap = pd.read_sql(
+                                    text("SELECT amount FROM financial_raw_us WHERE symbol = :sym AND item_name IN ('WeightedAverageNumberOfSharesOutstandingBasic', 'CommonStockSharesOutstanding') ORDER BY year DESC, quarter DESC LIMIT 1"),
+                                    self.sql_op.engine,
+                                    params={"sym": valuation_symbol},
+                                )
                                 if not df_us_cap.empty:
                                     shares = float(df_us_cap.iloc[0]['amount'])
                                     fin_summary['marketCap'] = self.format_large_number(curr_price * shares, currency)
@@ -611,22 +619,28 @@ class StockService:
                     if is_tw:
                         # TW Stock calculation from financial_raw_tw
                         clean_sym = valuation_symbol.replace('.TWO', '').replace('.TW', '')
-                        df_fin = pd.read_sql(f"SELECT * FROM financial_raw_tw WHERE symbol='{clean_sym}' ORDER BY year DESC, quarter DESC LIMIT 3000", self.sql_op.engine)
+                        df_fin = pd.read_sql(
+                            text("SELECT * FROM financial_raw_tw WHERE symbol = :sym ORDER BY year DESC, quarter DESC LIMIT 3000"),
+                            self.sql_op.engine,
+                            params={"sym": clean_sym},
+                        )
                         if df_fin.empty:
                             fin_summary['data_status'] = "Initial (0 Quarters) - Auto-Refresh Triggered"
-                            # 自癒機制：若資料缺失，觸發背景抓取任務
+                            # 自癒機制：若資料缺失，受互斥鎖保護觸發動態最新季報與排程歷史回補
                             try:
-                                from .scraper_tw_pw import scrape_tw_financials_playwright
                                 import threading
-                                # 抓取最近 2 年 (8 個季度)
+                                from stock_Django.data_freshness import _enqueue_historical_fundamental_backfill, _redis_distributed_lock
+                                from valuation.services.financial_data import FinancialDataLoader
+
                                 def bg_sync():
-                                    for y in [2024, 2023]:
-                                        for q in range(4, 0, -1):
-                                            try:
-                                                df_sync = scrape_tw_financials_playwright(clean_sym, y, q)
-                                                if not df_sync.empty:
-                                                    self.sql_op.bulk_upsert_raw_financials(df_sync, market='tw')
-                                            except: continue
+                                    with _redis_distributed_lock(f"lock:tw_fin_on_demand:{clean_sym}", timeout=120, blocking=False) as acquired:
+                                        if not acquired:
+                                            return
+                                        loader = FinancialDataLoader(valuation_symbol)
+                                        res = loader.ensure_data_freshness_sync(max_periods=2)
+                                        if (res or {}).get("remaining_periods", 0) > 0:
+                                            _enqueue_historical_fundamental_backfill(valuation_symbol, is_tw=True)
+
                                 threading.Thread(target=bg_sync, daemon=True).start()
                             except Exception as e_bg:
                                 logger.warning(f"Failed to trigger self-healing for {clean_sym}: {e_bg}")
@@ -775,7 +789,11 @@ class StockService:
                     else:
                         # US Stock Logic via financial_raw_us (DB-First)
                         try:
-                            df_fin_us = pd.read_sql(f"SELECT * FROM financial_raw_us WHERE symbol='{valuation_symbol}' ORDER BY year DESC, quarter DESC", self.sql_op.engine)
+                            df_fin_us = pd.read_sql(
+                                text("SELECT * FROM financial_raw_us WHERE symbol = :sym ORDER BY year DESC, quarter DESC"),
+                                self.sql_op.engine,
+                                params={"sym": valuation_symbol},
+                            )
                             if df_fin_us.empty:
                                 fin_summary['data_status'] = "Initial (0 Quarters)"
                             else:

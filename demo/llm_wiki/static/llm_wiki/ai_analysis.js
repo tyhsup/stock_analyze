@@ -645,14 +645,14 @@
         refreshPollTimer = setInterval(async () => {
             tries += 1;
             const res = await apiFetch(`/wiki/api/refresh-status/${encodeURIComponent(ticker)}/`, { method: "GET" });
-            if (!res.ok || !res.data || tries >= 12) {
+            if (!res.ok || !res.data || tries >= 40) {
                 clearInterval(refreshPollTimer);
                 refreshPollTimer = null;
                 return;
             }
             const pr = res.data.price_refresh || {};
             const nr = res.data.news_refresh || {};
-            pollBox.textContent = `資料更新進度 (${ticker})：股價 [${pr.status || "idle"}] ${pr.message || ""} | 新聞 [${nr.status || "idle"}] ${nr.message || ""}`;
+            pollBox.textContent = `資料更新進度 (${ticker})：行情與財報 [${pr.status || "idle"}] ${pr.message || ""} | 新聞 [${nr.status || "idle"}] ${nr.message || ""}`;
             if (pr.status !== "running" && nr.status !== "running") {
                 clearInterval(refreshPollTimer);
                 refreshPollTimer = null;

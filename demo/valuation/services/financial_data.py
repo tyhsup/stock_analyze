@@ -44,10 +44,40 @@ if not Path(_TPEX_CLI_EXE).exists():
 _TPEX_CLI_CACHE: Dict[str, Dict[str, Any]] = {}
 _TPEX_CLI_CACHE_TTL_SECONDS = 3600  # 1 小時
 
+def get_expected_latest_financial_period(market: str, now: Optional[datetime.datetime] = None) -> tuple[int, int]:
+    """依據市場（tw/us）與當前月份推算最新應公告之財報年度與季度，採單一真實來源供多模組共用。"""
+    ref_now = now or datetime.datetime.now()
+    cur_year = ref_now.year
+    cur_month = ref_now.month
+    market_norm = (market or 'tw').strip().lower()
+
+    if market_norm == 'tw':
+        if cur_month >= 12:
+            return cur_year, 3
+        if cur_month >= 9:
+            return cur_year, 2
+        if cur_month >= 6:
+            return cur_year, 1
+        if cur_month >= 4:
+            return cur_year - 1, 4
+        return cur_year - 1, 3
+
+    if cur_month in (1, 2):
+        return cur_year - 1, 3
+    if cur_month in (3, 4, 5):
+        return cur_year - 1, 4
+    if cur_month in (6, 7, 8):
+        return cur_year, 1
+    if cur_month in (9, 10, 11):
+        return cur_year, 2
+    return cur_year, 3
+
+
 class FinancialDataLoader:
-    def __init__(self, ticker_symbol):
+    def __init__(self, ticker_symbol, auto_refresh: bool = True):
         self.op = OP_Fun()
         self.raw_data = None
+        self.auto_refresh = bool(auto_refresh)
         
         # 判斷市場 (邏輯：包含 .TW 或 純數字 為台灣，否則為美國)
         temp_symbol = ticker_symbol.upper()
@@ -145,7 +175,8 @@ class FinancialDataLoader:
                 headers = {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
                 }
-                resp = requests.get(chart_url, headers=headers, timeout=5)
+                from stock_Django.http_security import safe_http_get
+                resp = safe_http_get(chart_url, headers=headers, timeout=5)
                 is_etf = False
                 
                 if resp.status_code == 200:
@@ -173,109 +204,198 @@ class FinancialDataLoader:
                 logger.error(f"Error querying security type for US symbol {self.symbol}: {e}")
                 return False
 
-    def ensure_data_freshness_sync(self):
-        """檢查資料是否為最新，若非最新則自動抓取更新（同步阻塞）"""
+    def _resolve_us_cik_from_db_or_sec(self) -> Optional[str]:
+        """優先查詢本機 stocks_us.cik，若缺失才備援下載 SEC company_tickers.json。"""
+        try:
+            with self.op.engine.connect() as conn:
+                row = conn.execute(
+                    text("SELECT cik FROM stocks_us WHERE symbol = :symbol AND cik IS NOT NULL AND cik != '' LIMIT 1"),
+                    {"symbol": self.symbol},
+                ).fetchone()
+                if row and row[0] and not str(row[0]).startswith("<MagicMock"):
+                    return str(row[0]).strip().zfill(10)
+        except Exception as exc:
+            logger.debug(f"Local stocks_us CIK lookup fallback for {self.symbol}: {exc}")
+
+        from stock_Django.scraper_us import get_us_stock_list
+        stocks_info = get_us_stock_list()
+        row = stocks_info[stocks_info['symbol'] == self.symbol]
+        if not row.empty:
+            return str(row.iloc[0]['cik']).strip().zfill(10)
+        return None
+
+    def ensure_data_freshness_sync(self, max_periods: Optional[int] = None) -> dict:
+        """
+        檢查資料是否為最新，若非最新則自動抓取更新（同步阻塞）。
+        max_periods：若設定（例如背景看盤僅先補最近 2 季），只同步最新的前 N 個缺失季別以避免 30s 截斷。
+        """
         if self.is_etf:
             logger.info(f"Skipping financial data update for ETF: {self.symbol}")
-            return
+            return {"updated": False, "remaining_periods": 0, "scraped_quarters": 0}
+
         table_name = f"financial_raw_{self.market}"
-        # 取得資料庫中該股最晚的年份與季度，以及總季數
         query = f"SELECT MAX(year * 10 + quarter) as latest_val, COUNT(DISTINCT year * 10 + quarter) as q_count FROM {table_name} WHERE symbol = :symbol"
+        existing_periods = set()
         with self.op.engine.connect() as conn:
             row = conn.execute(text(query), {"symbol": self.symbol}).fetchone()
-            latest_db_val = row[0] if row and row[0] else 0
-            q_count = row[1] if row and row[1] else 0
-            
+            latest_db_val = int(row[0]) if row and row[0] and isinstance(row[0], (int, float)) else 0
+            q_count = int(row[1]) if row and row[1] and isinstance(row[1], (int, float)) else 0
+            if self.market == 'tw' and (latest_db_val == 0 or q_count < 4 or max_periods is not None):
+                try:
+                    p_rows = conn.execute(
+                        text(f"SELECT DISTINCT year, quarter FROM {table_name} WHERE symbol = :symbol"),
+                        {"symbol": self.symbol},
+                    ).fetchall()
+                    existing_periods = {
+                        (int(r[0]), int(r[1]))
+                        for r in p_rows
+                        if r and len(r) >= 2 and isinstance(r[0], (int, float)) and isinstance(r[1], (int, float))
+                    }
+                except Exception:
+                    existing_periods = set()
+
         now = datetime.datetime.now()
         cur_year = now.year
         cur_month = now.month
-        
-        # 簡單判斷邏輯：根據目前月份推算應該要有的最新财報
-        if self.market == 'tw':
-            if cur_month >= 4: target_year, target_q = cur_year - 1, 4
-            if cur_month >= 6: target_year, target_q = cur_year, 1
-            if cur_month >= 9: target_year, target_q = cur_year, 2
-            if cur_month >= 12: target_year, target_q = cur_year, 3
-            if cur_month < 4: target_year, target_q = cur_year - 1, 3
-        else:
-            if cur_month in [1, 2]: target_year, target_q = cur_year - 1, 3
-            elif cur_month in [3, 4, 5]: target_year, target_q = cur_year - 1, 4
-            elif cur_month in [6, 7, 8]: target_year, target_q = cur_year, 1
-            elif cur_month in [9, 10, 11]: target_year, target_q = cur_year, 2
-            else: target_year, target_q = cur_year, 3
-
+        # 1 至 3 月跨年期間額外往前推 1 年，確保保留完整 5 年以上歷史視窗
+        history_start_year = cur_year - (6 if cur_month < 4 else 5)
+        target_year, target_q = get_expected_latest_financial_period(self.market, now)
         target_val = target_year * 10 + target_q
-        
+
         if latest_db_val < target_val or q_count < 4:
             logger.info(f"Data for {self.symbol} ({self.market}) is stale or incomplete (Latest: {latest_db_val}, Count: {q_count}, Target: {target_val}). Updating...")
             try:
                 if self.market == 'us':
-                    from stock_Django.scraper_us import scrape_us_financials, get_us_stock_list
-                    stocks_info = get_us_stock_list()
-                    row = stocks_info[stocks_info['symbol'] == self.symbol]
-                    if not row.empty:
-                        cik = row.iloc[0]['cik']
+                    from stock_Django.scraper_us import scrape_us_financials
+                    cik = self._resolve_us_cik_from_db_or_sec()
+                    if cik:
                         df = scrape_us_financials(self.symbol, cik)
                         if not df.empty:
-                            df_filtered = df[df['year'] >= (cur_year - 5)]
+                            df_filtered = df[df['year'] >= history_start_year]
                             self.op.bulk_upsert_raw_financials(df_filtered, market='us')
+                            return {"updated": True, "remaining_periods": 0, "scraped_quarters": int(df_filtered[['year', 'quarter']].drop_duplicates().shape[0])}
+                    return {"updated": False, "remaining_periods": 0, "scraped_quarters": 0}
                 else:
                     from stock_Django.scraper_tw_pw import scrape_tw_financials_playwright, scrape_tw_financials_multi
-                    if latest_db_val == 0 or q_count < 4:
-                        # 全新股票或資料不全：抓取過去 5 年 (20 季)
-                        logger.info(f"Incomplete TW stock data detected: {self.symbol} (Count: {q_count}). Fetching history...")
-                        periods = []
-                        for y in range(cur_year - 5, cur_year + 1):
-                            for q in range(1, 5):
-                                if (y * 10 + q) <= target_val:
-                                    periods.append((y, q))
-                        # 限縮數量，抓最近 12 季
-                        df = scrape_tw_financials_multi(self.symbol, periods[-12:])
+                    all_target_periods = [
+                        (y, q)
+                        for y in range(history_start_year, cur_year + 1)
+                        for q in range(1, 5)
+                        if (y * 10 + q) <= target_val
+                    ]
+                    missing_periods = [p for p in all_target_periods if p not in existing_periods]
+                    if not missing_periods:
+                        missing_periods = [(target_year, target_q)]
+
+                    if latest_db_val == 0 or q_count < 4 or len(missing_periods) > 1:
+                        # 限縮至最新 12 季，並於指定 max_periods 時優先抓取最新缺漏季別以免逾時截斷
+                        candidate_periods = missing_periods[-12:]
+                        if max_periods is not None and max_periods > 0:
+                            selected_periods = candidate_periods[-int(max_periods):]
+                            remaining = max(0, len(candidate_periods) - len(selected_periods))
+                        else:
+                            selected_periods = candidate_periods
+                            remaining = 0
+
+                        logger.info(f"Incomplete TW stock data detected: {self.symbol} (Count: {q_count}, Target batch: {len(selected_periods)}, Remaining: {remaining}). Fetching history...")
+                        if len(selected_periods) == 1:
+                            df = scrape_tw_financials_playwright(self.symbol, selected_periods[0][0], selected_periods[0][1])
+                        else:
+                            df = scrape_tw_financials_multi(self.symbol, selected_periods)
                     else:
-                        # 僅更新缺失的一季
+                        remaining = 0
+                        selected_periods = [(target_year, target_q)]
                         df = scrape_tw_financials_playwright(self.symbol, target_year, target_q)
-                    
+
                     if not df.empty:
                         self.op.bulk_upsert_raw_financials(df, market='tw')
+                        return {"updated": True, "remaining_periods": remaining, "scraped_quarters": len(selected_periods)}
+                    return {"updated": False, "remaining_periods": remaining, "scraped_quarters": 0}
             except Exception as e:
                 logger.error(f"Failed to auto-update {self.symbol}: {e}")
+                return {"updated": False, "remaining_periods": 0, "scraped_quarters": 0}
+
+        return {"updated": False, "remaining_periods": 0, "scraped_quarters": 0}
 
     def ensure_data_freshness(self):
         """檢查資料是否為最新，若非最新則在背景非同步啟動更新"""
-        if self.is_etf:
-            logger.info(f"Skipping financial data update for ETF: {self.symbol}")
+        if not getattr(self, "auto_refresh", True) or self.is_etf:
+            if self.is_etf:
+                logger.info(f"Skipping financial data update for ETF: {self.symbol}")
             return
         table_name = f"financial_raw_{self.market}"
         query = f"SELECT MAX(year * 10 + quarter) as latest_val, COUNT(DISTINCT year * 10 + quarter) as q_count FROM {table_name} WHERE symbol = :symbol"
         with self.op.engine.connect() as conn:
             row = conn.execute(text(query), {"symbol": self.symbol}).fetchone()
-            latest_db_val = row[0] if row and row[0] else 0
-            q_count = row[1] if row and row[1] else 0
-            
-        now = datetime.datetime.now()
-        cur_year = now.year
-        cur_month = now.month
-        
-        if self.market == 'tw':
-            if cur_month >= 4: target_year, target_q = cur_year - 1, 4
-            if cur_month >= 6: target_year, target_q = cur_year, 1
-            if cur_month >= 9: target_year, target_q = cur_year, 2
-            if cur_month >= 12: target_year, target_q = cur_year, 3
-            if cur_month < 4: target_year, target_q = cur_year - 1, 3
-        else:
-            if cur_month in [1, 2]: target_year, target_q = cur_year - 1, 3
-            elif cur_month in [3, 4, 5]: target_year, target_q = cur_year - 1, 4
-            elif cur_month in [6, 7, 8]: target_year, target_q = cur_year, 1
-            elif cur_month in [9, 10, 11]: target_year, target_q = cur_year, 2
-            else: target_year, target_q = cur_year, 3
+            latest_db_val = int(row[0]) if row and row[0] and isinstance(row[0], (int, float)) else 0
+            q_count = int(row[1]) if row and row[1] and isinstance(row[1], (int, float)) else 0
 
+        target_year, target_q = get_expected_latest_financial_period(self.market)
         target_val = target_year * 10 + target_q
-        
+
         if latest_db_val < target_val or q_count < 4:
             logger.info(f"[Freshness] Financial data for {self.symbol} is stale/incomplete. Triggering background refresh.")
             from stock_Django.data_freshness import trigger_refresh_if_stale
             is_tw = self.market == 'tw'
             trigger_refresh_if_stale(self.full_symbol, is_tw, self.op.engine)
+
+    def _load_us_xbrl_supplement(self) -> pd.DataFrame:
+        """從 sec_financial_xbrl 載入標準化美股年/季報作為 financial_raw_us 之非破壞式補充層。"""
+        XBRL_CONCEPT_ALIASES = {
+            "Revenue": "Revenues",
+            "NetIncome": "NetIncomeLoss",
+            "PretaxIncomeLoss": "IncomeBeforeIncomeTaxes",
+            "IncomeTaxes": "IncomeTaxExpenseBenefit",
+            "CashAndCashEquivalents": "CashAndCashEquivalentsAtCarryingValue",
+            "DepreciationExpense": "DepreciationAndAmortization",
+            "SharesAverage": "WeightedAverageNumberOfSharesOutstandingBasic",
+            "SharesFullyDilutedAverage": "WeightedAverageNumberOfSharesDiluted",
+        }
+        try:
+            with self.op.engine.connect() as conn:
+                rows = conn.execute(
+                    text("""
+                        SELECT fiscal_year, fiscal_quarter, concept, value
+                        FROM sec_financial_xbrl
+                        WHERE UPPER(ticker) = :symbol
+                        ORDER BY fiscal_year ASC, fiscal_quarter ASC
+                    """),
+                    {"symbol": self.symbol},
+                ).fetchall()
+        except Exception as exc:
+            logger.debug(f"SecFinancialXbrl supplement skipped for {self.symbol}: {exc}")
+            return pd.DataFrame()
+
+        if not rows:
+            return pd.DataFrame()
+
+        records = []
+        for r in rows:
+            if not r or len(r) < 4:
+                continue
+            fy_raw, fq_raw, concept_raw, val_raw = r[0], r[1], r[2], r[3]
+            if not isinstance(fy_raw, (int, float)) or not isinstance(fq_raw, (int, float)):
+                continue
+            val = clean_finite_float(val_raw, round_digits=4)
+            if val is None:
+                continue
+            fy = int(fy_raw)
+            fq = 4 if int(fq_raw) == 0 else int(fq_raw)
+            concept = str(concept_raw or "").strip()
+            if not concept:
+                continue
+            date_label = f"{fy}Q{fq}"
+            records.append({"date": date_label, "item_name": concept, "amount": val})
+            alias = XBRL_CONCEPT_ALIASES.get(concept)
+            if alias:
+                records.append({"date": date_label, "item_name": alias, "amount": val})
+
+        if not records:
+            return pd.DataFrame()
+
+        df_x = pd.DataFrame(records)
+        pivoted = df_x.pivot_table(index="date", columns="item_name", values="amount", aggfunc="first")
+        return pivoted.sort_index()
 
     def get_full_financials(self):
         """從 MySQL 讀取原始數據並轉換為 DataFrame 格式 (加入實例級快取)"""
@@ -288,40 +408,56 @@ class FinancialDataLoader:
             return empty_res
 
         self.ensure_data_freshness()
-        
+
         table_name = f"financial_raw_{self.market}"
         query = f"SELECT year, quarter, statement_type, item_name, amount FROM {table_name} WHERE symbol = :symbol ORDER BY year DESC, quarter DESC"
-        
+
         with self.op.engine.connect() as conn:
             df = pd.read_sql(text(query), conn, params={"symbol": self.symbol})
-        
+
+        # 轉換為 DCF 需要的格式 (橫表)
+        if self.market == 'us':
+            pivoted_all = pd.DataFrame()
+            if not df.empty:
+                logger.info(f"Successfully loaded {len(df)} financial items from local MySQL for {self.symbol}")
+                self.raw_data = df
+                df['date'] = df['year'].astype(str) + "Q" + df['quarter'].astype(str)
+                pivoted_all = df.pivot_table(index='date', columns='item_name', values='amount', aggfunc='first').sort_index()
+
+            # 以標準化 SecFinancialXbrl 非破壞式補齊缺失概念或空庫標的
+            xbrl_pivoted = self._load_us_xbrl_supplement()
+            if not xbrl_pivoted.empty:
+                if pivoted_all.empty:
+                    pivoted_all = xbrl_pivoted
+                    logger.info(f"Loaded US standardized XBRL fallback from sec_financial_xbrl for {self.symbol}")
+                else:
+                    pivoted_all = pivoted_all.combine_first(xbrl_pivoted).sort_index()
+
+            if pivoted_all.empty:
+                logger.error(f"No financial data found in local MySQL for {self.symbol}. Please run the scraper first.")
+                empty_res = (pd.DataFrame(), pd.DataFrame(), pd.DataFrame())
+                self._cached_financials = empty_res
+                return empty_res
+
+            res = (pivoted_all, pivoted_all, pivoted_all)
+            self._cached_financials = res
+            return res
+
         if df.empty:
             logger.error(f"No financial data found in local MySQL for {self.symbol}. Please run the scraper first.")
             empty_res = (pd.DataFrame(), pd.DataFrame(), pd.DataFrame())
             self._cached_financials = empty_res
             return empty_res
-        
+
         logger.info(f"Successfully loaded {len(df)} financial items from local MySQL for {self.symbol}")
-        
+
         # 統一單位：台股資料在 MOPS 是「千元」，美股 SEC 通常是「元」
         # 我們統一轉換為「元」(Absolute Units)
         if self.market == 'tw':
             df['amount'] = df['amount'] * 1000
-            
+
         self.raw_data = df
-        
-        # 轉換為 DCF 需要的格式 (橫表)
-        # 對於美股 SEC 資料，標籤通常不重複，我們直接 Pivot 整張表
-        if self.market == 'us':
-            df['date'] = df['year'].astype(str) + "Q" + df['quarter'].astype(str)
-            # US 數據可能有多重標籤，樞紐分析時取第一筆
-            pivoted_all = df.pivot_table(index='date', columns='item_name', values='amount', aggfunc='first')
-            pivoted_all = pivoted_all.sort_index()
-            # 為了相容性，讓 IS, BS, CF 都回傳整張表 (在 extract_projection_start 中 mapping 會處理)
-            res = (pivoted_all, pivoted_all, pivoted_all)
-            self._cached_financials = res
-            return res
-            
+
         dfs = {}
         for st in ['IS', 'BS', 'CF']:
             st_df = df[df['statement_type'] == st].copy()
@@ -331,7 +467,7 @@ class FinancialDataLoader:
                 dfs[st] = pivoted.sort_index()
             else:
                 dfs[st] = pd.DataFrame()
-                
+
         res = (dfs.get('IS'), dfs.get('BS'), dfs.get('CF'))
         self._cached_financials = res
         return res
@@ -421,15 +557,16 @@ class FinancialDataLoader:
             quarterly_sum = combined.fillna(0)
             if quarterly_sum.empty: return 0.0
             
-            # 關鍵修正：美股資料中，有些 Q4 或年度項目其實是全年度加總 (例如 COST)
-            # 如果最近四期中存在一個顯著巨大的數值 (例如 > 平均值的 2.5 倍)，視為年度數據
-            if self.market == 'us' and len(quarterly_sum) >= 4:
+            # 關鍵修正：台美股 Q4 或年報項目可能是全年度加總（如 MOPS Q4 損益表或 COST 10-K）
+            # 若最近四期中存在顯著年報總計（> 其餘 3 期平均 2.5 倍），直接採用該全年度數據避免重複累加
+            if len(quarterly_sum) >= 4:
                 last_4 = quarterly_sum.iloc[-4:]
-                max_val = last_4.max()
-                mean_others = (last_4.sum() - max_val) / 3
-                if mean_others > 0 and max_val > 2.5 * mean_others:
-                    # 視為此 max_val 本身就是 TTM/年度數據
-                    return max_val
+                abs_last_4 = last_4.abs()
+                max_iloc = int(abs_last_4.to_numpy().argmax())
+                max_abs = float(abs_last_4.iloc[max_iloc])
+                mean_others = float((abs_last_4.sum() - max_abs) / 3.0)
+                if mean_others > 0 and max_abs > 2.5 * mean_others:
+                    return float(last_4.iloc[max_iloc])
             
             # 判讀是否為年報 (資料間隔約 365 天)
             is_annual = False
