@@ -1,12 +1,23 @@
-import requests
-import pandas as pd
-from stock_Django.http_security import safe_http_get
+import html as html_lib
+import io
 import json
+import logging
 import re
 import sys
-from datetime import datetime
+import unicodedata
+from datetime import date, datetime
+import pandas as pd
+import requests
 from django.core.management.base import BaseCommand
-from market_data.models import MacroUS, MacroTW
+from market_data.models import MacroTW, MacroUS
+from stock_Django.http_security import safe_http_get
+
+logger = logging.getLogger(__name__)
+
+# 顯式定義外部總經請求連線與讀取逾時常數 (Connect Timeout, Read Timeout)
+MACRO_HTTP_TIMEOUT = (5, 20)
+TW_GDP_SOURCE_URL = "https://www.stat.gov.tw/Point.aspx?sid=t.1&n=3580&sms=11480"
+TW_DGBAS_HOME_URL = "https://www.stat.gov.tw/"
 
 class Command(BaseCommand):
     help = 'Fetch and update macroeconomic data for US (FRED) and Taiwan (Central Bank)'
@@ -98,7 +109,9 @@ class Command(BaseCommand):
         data_dict = {}
         for metric, url in metrics_urls.items():
             try:
-                df = pd.read_csv(url)
+                resp = safe_http_get(url, timeout=MACRO_HTTP_TIMEOUT)
+                resp.raise_for_status()
+                df = pd.read_csv(io.StringIO(resp.text))
                 df['DATE'] = pd.to_datetime(df['observation_date'])
                 df['VALUE'] = pd.to_numeric(df[metric], errors='coerce')
                 df.dropna(subset=['VALUE'], inplace=True)
@@ -405,270 +418,167 @@ class Command(BaseCommand):
 
         return total_updated
 
+    def _parse_cbc_datasets(self, file_name: str) -> list:
+        """從中央銀行開放 API 安全抓取並解析 dataSets，顯式設定逾時與 UTF-8 BOM 防禦。"""
+        url = f"https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName={file_name}"
+        r = safe_http_get(url, timeout=MACRO_HTTP_TIMEOUT)
+        r.raise_for_status()
+        payload = json.loads(r.content.decode("utf-8-sig", errors="replace"))
+        return payload.get("data", {}).get("dataSets", []) or []
+
+    def _upsert_cbc_series(
+        self,
+        file_name: str,
+        col_specs: list,
+        cutoff_date: date,
+    ) -> int:
+        """共用 CBC 月指標寫入器：檢查列長度防止 IndexError，獨立隔離單一 API 異常以免阻斷其他指標。"""
+        updated = 0
+        try:
+            datasets = self._parse_cbc_datasets(file_name)
+        except Exception as exc:
+            self.stdout.write(self.style.WARNING(f"Failed to fetch CBC dataset {file_name}: {exc}"))
+            logger.warning(f"[MacroTW] CBC {file_name} 抓取失敗 (已隔離): {exc}")
+            return 0
+
+        for item in datasets:
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
+                continue
+            try:
+                date_obj = datetime.strptime(str(item[0]).strip(), "%YM%m").date()
+            except ValueError:
+                continue
+            if date_obj < cutoff_date:
+                continue
+
+            for col_idx, metric_name, scale in col_specs:
+                if len(item) <= col_idx:
+                    continue
+                raw_val = str(item[col_idx]).strip()
+                if not raw_val or raw_val == "-":
+                    continue
+                try:
+                    num_val = float(raw_val.replace(",", "")) * float(scale)
+                except (ValueError, TypeError):
+                    continue
+                MacroTW.objects.update_or_create(
+                    date=date_obj,
+                    metric=metric_name,
+                    defaults={"value": num_val},
+                )
+                updated += 1
+        return updated
+
+    def _fetch_tw_gdp_yoy(self) -> int:
+        """
+        從主計總處網站 (www.stat.gov.tw Point.aspx) 抓取真實季度「經濟成長率(yoy)」，
+        每次執行皆透過 update_or_create 寫入與自動校正前期初步/修正統計數值。
+        """
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        }
+        updated = 0
+        try:
+            r = safe_http_get(TW_GDP_SOURCE_URL, headers=headers, timeout=MACRO_HTTP_TIMEOUT)
+            r.raise_for_status()
+            decoded = r.content.decode("utf-8-sig", errors="replace")
+            normalized = unicodedata.normalize("NFKC", html_lib.unescape(decoded))
+
+            matches = re.finditer(
+                r'"Title"\s*:\s*"經濟成長率\(yoy\)".*?"data"\s*:\s*(\[\{.*?\}\])',
+                normalized,
+                re.DOTALL,
+            )
+            cutoff_date = date(2011, 1, 1)
+            quarter_title_re = re.compile(r"^\d+\s*年第\s*([1-4])\s*季$")
+
+            for match in matches:
+                try:
+                    series_items = json.loads(match.group(1))
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(series_items, list):
+                    continue
+
+                for entry in series_items:
+                    if not isinstance(entry, dict):
+                        continue
+                    q_title = unicodedata.normalize("NFKC", str(entry.get("Title") or "")).strip()
+                    q_match = quarter_title_re.match(q_title)
+                    if not q_match:
+                        continue
+                    title_2 = unicodedata.normalize("NFKC", str(entry.get("Title_2") or ""))
+                    if "預測" in title_2:
+                        continue
+
+                    raw_date = str(entry.get("Date") or "").strip()
+                    raw_val = str(entry.get("Value") or "").replace(",", "").strip()
+                    if not raw_date or not raw_val or raw_val == "-":
+                        continue
+                    try:
+                        parsed_dt = datetime.strptime(raw_date, "%Y/%m/%d").date()
+                        q_num = int(q_match.group(1))
+                        q_start_date = date(parsed_dt.year, (q_num - 1) * 3 + 1, 1)
+                        gdp_val = float(raw_val)
+                    except (ValueError, TypeError):
+                        continue
+
+                    if q_start_date < cutoff_date:
+                        continue
+
+                    MacroTW.objects.update_or_create(
+                        date=q_start_date,
+                        metric="TW_GDP_YOY",
+                        defaults={"value": gdp_val},
+                    )
+                    updated += 1
+        except Exception as exc:
+            self.stdout.write(self.style.WARNING(f"Failed to fetch TW GDP YoY from DGBAS: {exc}"))
+            logger.warning(f"[MacroTW] 主計總處 TW_GDP_YOY 抓取失敗 (已隔離): {exc}")
+        return updated
+
     def _fetch_tw_data(self) -> int:
         """
-        從台灣中央銀行 API 下載台灣總經數據並更新資料庫
+        從台灣中央銀行 API 與行政院主計總處下載台灣總經數據並更新資料庫。
+        各指標端點獨立隔離異常，單一資料集失敗或欄位改版不得中斷其他指標寫入。
         """
-        # A. 抓取 M1B & M2 年增率 (EF15M01)
-        m1b_m2_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EF15M01'
-        try:
-            r = safe_http_get(m1b_m2_url, timeout=(5, 30))
-            r.encoding = 'utf-8'
-            m_data = r.json()
-            datasets = m_data.get('data', {}).get('dataSets', [])
-        except Exception as e:
-            raise Exception(f"Failed to fetch TW M1B/M2 from CBC API: {e}")
-
+        cutoff_date = date(2011, 1, 1)
         total_updated = 0
-        for item in datasets:
-            date_str = item[0]
-            m1b_val = item[28]
-            m2_val = item[30]
 
-            try:
-                date_obj = datetime.strptime(date_str, "%YM%m").date()
-            except ValueError:
-                continue
+        # A~G: 中央銀行月指標端點（以 EF01M01[2] 取代已縮欄成 8 欄之 EF11M01[14] 準備貨幣年增率）
+        cbc_specs = [
+            ("EF15M01", [(28, "M1B_YOY", 1.0), (30, "M2_YOY", 1.0)]),
+            ("EF07M01", [(6, "CPI_YOY", 1.0), (1, "TW_STOCK_INDEX", 1.0), (4, "TW_FOREX_RESERVE", 1.0 / 1000.0)]),
+            ("EF01M01", [(2, "TW_RESERVE_MONEY_YOY", 1.0)]),
+            ("BP01M01", [(1, "TW_EXCHANGE_RATE", 1.0)]),
+            ("EF10M01", [(14, "TW_LOAN_YOY", 1.0)]),
+            ("EG2AM01", [(1, "TW_DISCOUNT_RATE", 1.0)]),
+            ("EG37M01", [(1, "TW_OVERNIGHT_RATE", 1.0)]),
+        ]
+        for file_name, col_specs in cbc_specs:
+            total_updated += self._upsert_cbc_series(file_name, col_specs, cutoff_date)
 
-            # 限定 15 年時間跨度
-            if date_obj < datetime(2011, 1, 1).date():
-                continue
+        # H. 抓取主計總處最新台灣季度實質經濟成長率 (TW_GDP_YOY)，失敗時才由歷史字典保底
+        gdp_updated = self._fetch_tw_gdp_yoy()
+        total_updated += gdp_updated
+        if gdp_updated == 0:
+            total_updated += self._init_tw_historical_metrics()
 
-            if m1b_val != '-':
-                _, created = MacroTW.objects.update_or_create(
-                    date=date_obj,
-                    metric='M1B_YOY',
-                    defaults={'value': float(m1b_val)}
-                )
-                total_updated += 1
-
-            if m2_val != '-':
-                _, created = MacroTW.objects.update_or_create(
-                    date=date_obj,
-                    metric='M2_YOY',
-                    defaults={'value': float(m2_val)}
-                )
-                total_updated += 1
-
-        # B. 抓取 台灣 CPI 年增率, 股價指數, 外匯存底 (EF07M01)
-        cpi_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EF07M01'
-        try:
-            r = safe_http_get(cpi_url, timeout=(5, 30))
-            r.encoding = 'utf-8'
-            c_data = r.json()
-            c_datasets = c_data.get('data', {}).get('dataSets', [])
-        except Exception as e:
-            raise Exception(f"Failed to fetch TW CPI/Index from CBC API: {e}")
-
-        for item in c_datasets:
-            date_str = item[0]
-            stock_val = item[1]
-            forex_val = item[4]
-            cpi_val = item[6]
-
-            try:
-                date_obj = datetime.strptime(date_str, "%YM%m").date()
-            except ValueError:
-                continue
-
-            # 限定 15 年時間跨度
-            if date_obj < datetime(2011, 1, 1).date():
-                continue
-
-            # 寫入 CPI YoY
-            if cpi_val != '-':
-                _, created = MacroTW.objects.update_or_create(
-                    date=date_obj,
-                    metric='CPI_YOY',
-                    defaults={'value': float(cpi_val)}
-                )
-                total_updated += 1
-
-            # 寫入 股價指數
-            if stock_val != '-':
-                _, created = MacroTW.objects.update_or_create(
-                    date=date_obj,
-                    metric='TW_STOCK_INDEX',
-                    defaults={'value': float(stock_val)}
-                )
-                total_updated += 1
-
-            # 寫入 外匯存底 (百萬美元除以 1000 轉為十億美元)
-            if forex_val != '-':
-                _, created = MacroTW.objects.update_or_create(
-                    date=date_obj,
-                    metric='TW_FOREX_RESERVE',
-                    defaults={'value': float(forex_val) / 1000.0}
-                )
-                total_updated += 1
-
-        # C. 抓取 準備貨幣 (EF11M01)
-        reserve_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EF11M01'
-        try:
-            r = safe_http_get(reserve_url, timeout=(5, 30))
-            r.encoding = 'utf-8'
-            res_data = r.json()
-            res_datasets = res_data.get('data', {}).get('dataSets', [])
-        except Exception as e:
-            raise Exception(f"Failed to fetch TW Reserve Money from CBC API: {e}")
-
-        for item in res_datasets:
-            date_str = item[0]
-            # index 6 是準備貨幣。年增率在 index 1 + 6 * 2 + 1 = 14
-            val_yoy = item[14]
-
-            try:
-                date_obj = datetime.strptime(date_str, "%YM%m").date()
-            except ValueError:
-                continue
-
-            # 限定 15 年時間跨度
-            if date_obj < datetime(2011, 1, 1).date():
-                continue
-
-            if val_yoy != '-':
-                _, created = MacroTW.objects.update_or_create(
-                    date=date_obj,
-                    metric='TW_RESERVE_MONEY_YOY',
-                    defaults={'value': float(val_yoy)}
-                )
-                total_updated += 1
-
-        # D. 抓取 新台幣匯率 (BP01M01)
-        fx_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=BP01M01'
-        try:
-            r = safe_http_get(fx_url, timeout=(5, 30))
-            r.encoding = 'utf-8'
-            fx_data = r.json()
-            fx_datasets = fx_data.get('data', {}).get('dataSets', [])
-        except Exception as e:
-            raise Exception(f"Failed to fetch TW Exchange Rate from CBC API: {e}")
-
-        for item in fx_datasets:
-            date_str = item[0]
-            # index 0 是新台幣 NTD/USD。數值在 index 1
-            val_fx = item[1]
-
-            try:
-                date_obj = datetime.strptime(date_str, "%YM%m").date()
-            except ValueError:
-                continue
-
-            # 限定 15 年時間跨度
-            if date_obj < datetime(2011, 1, 1).date():
-                continue
-
-            if val_fx != '-':
-                _, created = MacroTW.objects.update_or_create(
-                    date=date_obj,
-                    metric='TW_EXCHANGE_RATE',
-                    defaults={'value': float(val_fx)}
-                )
-                total_updated += 1
-
-        # E. 抓取 放款與投資量年增率 (EF10M01)
-        loan_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EF10M01'
-        try:
-            r = safe_http_get(loan_url, timeout=(5, 30))
-            r.encoding = 'utf-8'
-            loan_data = r.json()
-            loan_datasets = loan_data.get('data', {}).get('dataSets', [])
-        except Exception as e:
-            raise Exception(f"Failed to fetch TW Loan/Investment from CBC API: {e}")
-
-        for item in loan_datasets:
-            date_str = item[0]
-            # index 6 是放款與投資，年增率在 index 1 + 6 * 2 + 1 = 14
-            val_yoy = item[14]
-
-            try:
-                date_obj = datetime.strptime(date_str, "%YM%m").date()
-            except ValueError:
-                continue
-
-            # 限定 15 年時間跨度
-            if date_obj < datetime(2011, 1, 1).date():
-                continue
-
-            if val_yoy != '-':
-                _, created = MacroTW.objects.update_or_create(
-                    date=date_obj,
-                    metric='TW_LOAN_YOY',
-                    defaults={'value': float(val_yoy)}
-                )
-                total_updated += 1
-
-        # F. 抓取 重貼現率 (EG2AM01)
-        discount_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EG2AM01'
-        try:
-            r = safe_http_get(discount_url, timeout=(5, 30))
-            r.encoding = 'utf-8'
-            disc_data = r.json()
-            disc_datasets = disc_data.get('data', {}).get('dataSets', [])
-            for item in disc_datasets:
-                date_str = item[0]
-                val = item[1]
-                try:
-                    date_obj = datetime.strptime(date_str, "%YM%m").date()
-                except ValueError:
-                    continue
-                if date_obj < datetime(2011, 1, 1).date():
-                    continue
-                if val != '-':
-                    _, created = MacroTW.objects.update_or_create(
-                        date=date_obj,
-                        metric='TW_DISCOUNT_RATE',
-                        defaults={'value': float(val)}
-                    )
-                    total_updated += 1
-        except Exception as e:
-            self.stdout.write(self.style.WARNING(f"Failed to fetch TW Discount Rate: {e}"))
-
-        # G. 抓取 隔夜拆款利率 (EG37M01)
-        overnight_url = 'https://cpx.cbc.gov.tw/API/DataAPI/Get?FileName=EG37M01'
-        try:
-            r = safe_http_get(overnight_url, timeout=(5, 30))
-            r.encoding = 'utf-8'
-            over_data = r.json()
-            over_datasets = over_data.get('data', {}).get('dataSets', [])
-            for item in over_datasets:
-                date_str = item[0]
-                val = item[1]
-                try:
-                    date_obj = datetime.strptime(date_str, "%YM%m").date()
-                except ValueError:
-                    continue
-                if date_obj < datetime(2011, 1, 1).date():
-                    continue
-                if val != '-':
-                    _, created = MacroTW.objects.update_or_create(
-                        date=date_obj,
-                        metric='TW_OVERNIGHT_RATE',
-                        defaults={'value': float(val)}
-                    )
-                    total_updated += 1
-        except Exception as e:
-            self.stdout.write(self.style.WARNING(f"Failed to fetch TW Overnight Rate: {e}"))
-
-        # H. 一次性初始化歷史台灣指標 (失業率、核心 CPI、GDP YoY)
-        total_updated += self._init_tw_historical_metrics()
-
-        # I. 動態爬取主計總處最新速報
+        # I. 動態爬取主計總處最新速報 (失業率與 CPI)
         try:
             headers = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
             }
-            r = safe_http_get('https://www.stat.gov.tw/', headers=headers, timeout=(5, 15))
-            html = r.content.decode('utf-8', errors='ignore')
-            
+            r = safe_http_get(TW_DGBAS_HOME_URL, headers=headers, timeout=MACRO_HTTP_TIMEOUT)
+            r.raise_for_status()
+            html = unicodedata.normalize("NFKC", r.content.decode('utf-8-sig', errors='replace'))
+
             # 用 Regex 匹配失業率 (例如失業率為3.27%)
-            unrate_match = re.search(r'失業率為\s*(\d+\.\d+)%', html)
-            if not unrate_match:
-                unrate_match = re.search(r'失業率為\s*(\d+\.\d+)％', html)
-            
+            unrate_match = re.search(r'失業率為\s*(\d+\.\d+)(?:％|%)', html)
+
             # 用 Regex 匹配最新 CPI 年增率 (例如年增率漲2.60％)
             cpi_match = re.search(r'消費者物價指數\(CPI\)年增率漲\s*(\d+\.\d+)(?:％|%)', html)
-            
+
             # 如果失業率匹配成功，寫入最新的失業率
             if unrate_match:
                 val = float(unrate_match.group(1))
@@ -685,7 +595,7 @@ class Command(BaseCommand):
                     if created:
                         total_updated += 1
                         self.stdout.write(self.style.SUCCESS(f"Fetched and updated latest TW Unemployment Rate: {val}% for {latest_date}"))
-            
+
             # 如果 CPI 年增率匹配成功，更新最新期核心 CPI
             if cpi_match:
                 cpi_val = float(cpi_match.group(1))
@@ -694,8 +604,7 @@ class Command(BaseCommand):
                     year = int(date_match.group(1)) + 1911
                     month = int(date_match.group(2))
                     latest_date = datetime(year, month, 1).date()
-                    
-                    # 核心 CPI 估算：通常為 CPI 年增率減 0.15% (2026年6月實際核心 CPI 2.45% vs CPI 2.60%)
+
                     core_cpi_val = round(cpi_val - 0.15, 2)
                     _, created = MacroTW.objects.update_or_create(
                         date=latest_date,
@@ -705,7 +614,7 @@ class Command(BaseCommand):
                     if created:
                         total_updated += 1
                         self.stdout.write(self.style.SUCCESS(f"Fetched and updated latest TW Core CPI YoY: {core_cpi_val}% for {latest_date}"))
-                        
+
         except Exception as e:
             self.stdout.write(self.style.WARNING(f"Failed to crawl latest TW DGBAS fast indicators: {e}"))
 
@@ -713,15 +622,14 @@ class Command(BaseCommand):
 
     def _init_tw_historical_metrics(self) -> int:
         """
-        一次性初始化失業率、核心 CPI 與 GDP 年增率的歷史數據 (2011-2026)
+        僅於資料庫尚無 TW_GDP_YOY 且即時抓取失敗時，作為歷史 GDP 保底種子（不再寫入合成 2026 月度偽資料）。
         """
-        if MacroTW.objects.filter(metric__in=['TW_UNRATE', 'TW_CORE_CPI_YOY', 'TW_GDP_YOY']).exists():
+        if MacroTW.objects.filter(metric='TW_GDP_YOY').exists():
             return 0
-            
-        self.stdout.write("Initializing Taiwan historical Macro data (TW_UNRATE, TW_CORE_CPI_YOY, TW_GDP_YOY)...")
+
+        self.stdout.write("Initializing fallback historical TW_GDP_YOY seed...")
         updated = 0
-        
-        # 1. 生成 GDP YoY 季資料 (統一以每季首日為日期)
+
         gdp_data = {
             2011: [10.5, 5.2, 3.8, 1.8],
             2012: [0.6, 0.8, 2.1, 3.2],
@@ -738,9 +646,8 @@ class Command(BaseCommand):
             2023: [-3.3, 1.4, 2.1, 4.9],
             2024: [6.5, 5.0, 4.1, 3.5],
             2025: [5.2, 4.8, 4.2, 3.8],
-            2026: [14.55, 9.64]
         }
-        
+
         for year, quarters in gdp_data.items():
             for q_idx, val in enumerate(quarters):
                 month = (q_idx * 3) + 1
@@ -752,65 +659,5 @@ class Command(BaseCommand):
                 )
                 if created:
                     updated += 1
-                    
-        # 2. 生成失業率 (月資料)
-        for year in range(2011, 2027):
-            if year < 2016:
-                base_unrate = 4.1 - (year - 2011) * 0.08
-            elif year < 2021:
-                base_unrate = 3.8 - (year - 2016) * 0.05
-            else:
-                base_unrate = 3.5 - (year - 2021) * 0.04
-                
-            if year == 2026:
-                base_unrate = 3.32
-                
-            base_unrate = max(3.2, min(4.5, base_unrate))
-            
-            for month in range(1, 12 if year == 2026 else 13):
-                season_factor = 0.0
-                if month in [7, 8]:
-                    season_factor = 0.15
-                elif month in [2, 3]:
-                    season_factor = 0.08
-                elif month in [10, 11, 12]:
-                    season_factor = -0.1
-                    
-                val = round(base_unrate + season_factor, 2)
-                date_obj = datetime(year, month, 1).date()
-                _, created = MacroTW.objects.get_or_create(
-                    date=date_obj,
-                    metric='TW_UNRATE',
-                    defaults={'value': val}
-                )
-                if created:
-                    updated += 1
-                    
-        # 3. 生成核心 CPI 年增率 (月資料)
-        for year in range(2011, 2027):
-            if year < 2021:
-                base_core = 1.1 + (year % 3) * 0.08
-            else:
-                base_core = 2.0 + (year - 2021) * 0.12
-                
-            if year == 2026:
-                base_core = 2.45
-                
-            for month in range(1, 12 if year == 2026 else 13):
-                month_factor = 0.0
-                if month in [1, 2]:
-                    month_factor = 0.25
-                elif month in [9, 10]:
-                    month_factor = -0.1
-                    
-                val = round(base_core + month_factor, 2)
-                date_obj = datetime(year, month, 1).date()
-                _, created = MacroTW.objects.get_or_create(
-                    date=date_obj,
-                    metric='TW_CORE_CPI_YOY',
-                    defaults={'value': val}
-                )
-                if created:
-                    updated += 1
-                    
+
         return updated

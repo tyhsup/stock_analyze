@@ -12,10 +12,11 @@ import requests
 import pickle
 import time
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List, Tuple
 
 # Adapt imports for Django environment
 from stock_Django.mySQL_OP import OP_Fun, clean_finite_float, retry_on_deadlock
+from stock_Django.http_security import get_shared_redis_client, json_safe_value
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,284 @@ def get_expected_latest_financial_period(market: str, now: Optional[datetime.dat
     if cur_month in (9, 10, 11):
         return cur_year, 2
     return cur_year, 3
+
+
+_TW_SHARES_EXCLUDE_KEYWORDS = (
+    "預收", "待註銷", "庫藏", "約當", "股數", "特別股", "溢價", "資本公積", "每股面額", "盈餘"
+)
+_TW_SHARES_PRIORITY = ("普通股股本", "股本合計", "股本")
+_TW_DEBT_COMPONENT_KEYS = (
+    "短期借款",
+    "應付短期票券",
+    "一年內到期長期負債",
+    "一年或一營業週期內到期長期負債",
+    "一年或一營業週期內到期長期借款",
+    "長期借款",
+    "應付公司債",
+    "短期債務",
+    "流動/非流動負債-借款",
+    "非流動負債-借款",
+)
+_TW_DEBT_AGGREGATE_KEYS = ("Total Debt", "Long Term Debt", "Short Long Term Debt")
+_TW_LEASE_COMPONENT_KEYS = (
+    "租賃負債－流動",
+    "租賃負債-流動",
+    "流動租賃負債",
+    "租賃負債－非流動",
+    "租賃負債-非流動",
+    "非流動租賃負債",
+)
+_TW_LEASE_AGGREGATE_KEYS = ("租賃負債", "Operating Lease Liability", "Lease Liabilities")
+_US_DEBT_COMPONENT_KEYS = (
+    "ShortTermBorrowings",
+    "CommercialPaper",
+    "LongTermDebtCurrent",
+    "LongTermDebtNoncurrent",
+)
+_US_DEBT_AGGREGATE_KEYS = (
+    "LongTermDebt",
+    "LongTermDebtAndCapitalLeaseObligations",
+    "Total Debt",
+    "Long Term Debt",
+)
+_US_LEASE_COMPONENT_KEYS = (
+    "OperatingLeaseLiabilityCurrent",
+    "OperatingLeaseLiabilityNoncurrent",
+    "FinanceLeaseLiabilityCurrent",
+    "FinanceLeaseLiabilityNoncurrent",
+)
+_US_LEASE_AGGREGATE_KEYS = ("OperatingLeaseLiability",)
+
+
+def _select_tw_shares_from_rows(rows: List[Tuple[int, int, str, Any]]) -> Optional[float]:
+    """
+    依最新財報季別與精確優先序解析台股普通股發行股數，排除「預收股本」與「待註銷股本股數」等干擾科目。
+    輸入為 [(year, quarter, item_name, amount), ...]。
+    """
+    grouped: Dict[Tuple[int, int], Dict[str, float]] = {}
+    par_values: Dict[Tuple[int, int], float] = {}
+
+    for row in rows:
+        if not row or len(row) < 4:
+            continue
+        yr, qtr, item_raw, amt_raw = row[0], row[1], row[2], row[3]
+        if not isinstance(yr, (int, float)) or not isinstance(qtr, (int, float)):
+            continue
+        item_name = str(item_raw or "").strip()
+        amt = clean_finite_float(amt_raw, round_digits=6)
+        if not item_name or amt is None:
+            continue
+
+        period = (int(yr), int(qtr))
+        if item_name == "普通股每股面額" and 0 < amt <= 100:
+            par_values[period] = float(amt)
+            continue
+
+        if amt <= 0 or any(kw in item_name for kw in _TW_SHARES_EXCLUDE_KEYWORDS):
+            continue
+
+        grouped.setdefault(period, {})[item_name] = float(amt)
+
+    for period in sorted(grouped.keys(), reverse=True):
+        items = grouped[period]
+        chosen_amount = None
+        for exact_key in _TW_SHARES_PRIORITY:
+            if exact_key in items and items[exact_key] > 0:
+                chosen_amount = items[exact_key]
+                break
+        if chosen_amount is None:
+            for k, v in items.items():
+                if "普通股" in k and "股本" in k and v > 0:
+                    chosen_amount = v
+                    break
+        if chosen_amount is None:
+            for k, v in items.items():
+                if "股本" in k and v > 0:
+                    chosen_amount = v
+                    break
+        if chosen_amount is not None and chosen_amount > 0:
+            par_val = par_values.get(period) or (max(par_values.values()) if par_values else 10.0)
+            if par_val <= 0:
+                par_val = 10.0
+            return float((chosen_amount * 1000.0) / par_val)
+
+    return None
+
+
+def query_shares_outstanding_from_db(conn, symbol: str, market: str = "tw") -> Optional[float]:
+    """從 financial_raw_tw / financial_raw_us 精確查詢最新普通股流通股數（台股排除預收股本）。"""
+    clean_sym = str(symbol or "").strip().upper()
+    market_norm = (market or "tw").strip().lower()
+    if not clean_sym:
+        return None
+
+    if market_norm == "tw":
+        rows = conn.execute(
+            text("""
+                SELECT year, quarter, item_name, amount
+                FROM financial_raw_tw
+                WHERE symbol = :symbol
+                  AND statement_type = 'BS'
+                  AND (item_name LIKE :p1 OR item_name LIKE :p2)
+                ORDER BY year DESC, quarter DESC
+                LIMIT 40
+            """),
+            {"symbol": clean_sym, "p1": "%股本%", "p2": "%普通股%"},
+        ).fetchall()
+        return _select_tw_shares_from_rows(rows)
+
+    rows = conn.execute(
+        text("""
+            SELECT year, quarter, item_name, amount
+            FROM financial_raw_us
+            WHERE symbol = :symbol
+              AND (item_name LIKE :p1 OR item_name LIKE :p2)
+            ORDER BY year DESC, quarter DESC
+            LIMIT 12
+        """),
+        {"symbol": clean_sym, "p1": "%CommonStockSharesOutstanding%", "p2": "%WeightedAverageNumberOfSharesOutstandingBasic%"},
+    ).fetchall()
+    grouped_us: Dict[Tuple[int, int], Dict[str, float]] = {}
+    for row in rows:
+        if not row or len(row) < 4:
+            continue
+        amt = clean_finite_float(row[3], round_digits=6)
+        if amt is not None and amt > 0:
+            grouped_us.setdefault((int(row[0]), int(row[1])), {})[str(row[2]).strip()] = float(amt)
+    for period in sorted(grouped_us.keys(), reverse=True):
+        items = grouped_us[period]
+        if "CommonStockSharesOutstanding" in items:
+            return items["CommonStockSharesOutstanding"]
+        for k, v in items.items():
+            if "CommonStockSharesOutstanding" in k:
+                return v
+        for v in items.values():
+            return v
+    return None
+
+
+def _sum_bs_components(series: pd.Series, component_keys: Tuple[str, ...], aggregate_keys: Tuple[str, ...]) -> float:
+    """累加資產負債表子項目（例如短期借款與長期借款），若無子項目再回退至合計科目，避免重複計算。"""
+    comp_sum = 0.0
+    found_comp = False
+    for k in component_keys:
+        if k in series.index and not pd.isna(series[k]):
+            val = clean_finite_float(series[k], round_digits=6)
+            if val is not None:
+                comp_sum += max(float(val), 0.0)
+                found_comp = True
+    if found_comp:
+        return float(comp_sum)
+
+    for k in aggregate_keys:
+        if k in series.index and not pd.isna(series[k]):
+            val = clean_finite_float(series[k], round_digits=6)
+            if val is not None:
+                return float(max(val, 0.0))
+    return 0.0
+
+
+def query_interest_bearing_debt_from_db(conn, symbol: str, market: str = "tw", include_lease: bool = True) -> float:
+    """從最新一期資產負債表精確彙總純附息負債（不含應付帳款等非附息營運負債）。"""
+    clean_sym = str(symbol or "").strip().upper()
+    market_norm = (market or "tw").strip().lower()
+    if not clean_sym:
+        return 0.0
+
+    table_name = f"financial_raw_{market_norm}"
+    comp_keys = list(_TW_DEBT_COMPONENT_KEYS if market_norm == "tw" else _US_DEBT_COMPONENT_KEYS)
+    lease_keys = list(_TW_LEASE_COMPONENT_KEYS if market_norm == "tw" else _US_LEASE_COMPONENT_KEYS)
+    if include_lease:
+        target_names = comp_keys + lease_keys
+    else:
+        target_names = comp_keys
+
+    latest_row = conn.execute(
+        text(f"SELECT year, quarter FROM {table_name} WHERE symbol = :symbol ORDER BY year DESC, quarter DESC LIMIT 1"),
+        {"symbol": clean_sym},
+    ).fetchone()
+    if not latest_row or latest_row[0] is None or latest_row[1] is None:
+        return 0.0
+
+    yr, qtr = int(latest_row[0]), int(latest_row[1])
+    rows = conn.execute(
+        text(f"""
+            SELECT item_name, amount
+            FROM {table_name}
+            WHERE symbol = :symbol AND year = :yr AND quarter = :qtr
+              AND (statement_type = 'BS' OR :mkt = 'us')
+        """),
+        {"symbol": clean_sym, "yr": yr, "qtr": qtr, "mkt": market_norm},
+    ).fetchall()
+
+    row_map: Dict[str, float] = {}
+    for item_raw, amt_raw in rows:
+        name = str(item_raw or "").strip()
+        amt = clean_finite_float(amt_raw, round_digits=6)
+        if name and amt is not None:
+            row_map[name] = float(amt)
+
+    series = pd.Series(row_map) if row_map else pd.Series(dtype=float)
+    debt_val = _sum_bs_components(series, tuple(comp_keys), _TW_DEBT_AGGREGATE_KEYS if market_norm == "tw" else _US_DEBT_AGGREGATE_KEYS)
+    if include_lease:
+        debt_val += _sum_bs_components(series, tuple(lease_keys), _TW_LEASE_AGGREGATE_KEYS if market_norm == "tw" else _US_LEASE_AGGREGATE_KEYS)
+
+    return float(debt_val * 1000.0) if market_norm == "tw" else float(debt_val)
+
+
+def build_expected_financial_periods(
+    market: str,
+    now: Optional[datetime.datetime] = None,
+) -> Tuple[List[Tuple[int, int]], int, int]:
+    """建構近 5 至 6 年視窗內截至最新應公告季別的所有預期 (year, quarter) 清單。"""
+    ref_now = now or datetime.datetime.now()
+    cur_year = ref_now.year
+    history_start_year = cur_year - (6 if ref_now.month < 4 else 5)
+    target_year, target_q = get_expected_latest_financial_period(market, ref_now)
+    target_val = target_year * 10 + target_q
+    all_periods = [
+        (y, q)
+        for y in range(history_start_year, target_year + 1)
+        for q in range(1, 5)
+        if (y * 10 + q) <= target_val
+    ]
+    return all_periods, target_year, target_q
+
+
+def _parse_year_quarter_label(label: Any) -> Optional[Tuple[int, int]]:
+    """將 '2026Q3' 或 '2026' 解析為 (year, quarter) 元組。"""
+    s = str(label or "").strip().upper()
+    if len(s) == 4 and s.isdigit():
+        return int(s), 4
+    if len(s) == 6 and s[:4].isdigit() and s[4] == "Q" and s[5] in ("1", "2", "3", "4"):
+        return int(s[:4]), int(s[5])
+    return None
+
+
+def _is_annual_series_index(index) -> bool:
+    """僅當所有標籤均為年度或 Q4 期別時才判定為年報序列，避免跳季缺口誤判。"""
+    labels = list(index)
+    if not labels:
+        return False
+    return all(len(str(idx)) == 4 or str(idx).upper().endswith("Q4") for idx in labels)
+
+
+def _latest_contiguous_quarter_series(series: pd.Series, max_gap_quarters: int = 2) -> pd.Series:
+    """擷取從最新一期往回連續無多年斷層的季度序列，避免遠年資料與近年混合。"""
+    if series.empty:
+        return series
+    parsed = [_parse_year_quarter_label(idx) for idx in series.index]
+    if any(p is None for p in parsed):
+        return series
+
+    cut_start = len(series) - 1
+    for i in range(len(parsed) - 1, 0, -1):
+        curr_ord = parsed[i][0] * 4 + parsed[i][1]
+        prev_ord = parsed[i - 1][0] * 4 + parsed[i - 1][1]
+        if (curr_ord - prev_ord) > max_gap_quarters:
+            break
+        cut_start = i - 1
+    return series.iloc[cut_start:]
 
 
 class FinancialDataLoader:
@@ -240,7 +519,7 @@ class FinancialDataLoader:
             row = conn.execute(text(query), {"symbol": self.symbol}).fetchone()
             latest_db_val = int(row[0]) if row and row[0] and isinstance(row[0], (int, float)) else 0
             q_count = int(row[1]) if row and row[1] and isinstance(row[1], (int, float)) else 0
-            if self.market == 'tw' and (latest_db_val == 0 or q_count < 4 or max_periods is not None):
+            if self.market == 'tw':
                 try:
                     p_rows = conn.execute(
                         text(f"SELECT DISTINCT year, quarter FROM {table_name} WHERE symbol = :symbol"),
@@ -259,11 +538,30 @@ class FinancialDataLoader:
         cur_month = now.month
         # 1 至 3 月跨年期間額外往前推 1 年，確保保留完整 5 年以上歷史視窗
         history_start_year = cur_year - (6 if cur_month < 4 else 5)
-        target_year, target_q = get_expected_latest_financial_period(self.market, now)
+        all_target_periods, target_year, target_q = build_expected_financial_periods(self.market, now)
         target_val = target_year * 10 + target_q
 
-        if latest_db_val < target_val or q_count < 4:
-            logger.info(f"Data for {self.symbol} ({self.market}) is stale or incomplete (Latest: {latest_db_val}, Count: {q_count}, Target: {target_val}). Updating...")
+        missing_periods = []
+        nodata_periods = set()
+        redis_client = get_shared_redis_client()
+        if self.market == 'tw':
+            target_window = all_target_periods[-12:]
+            if redis_client is not None:
+                try:
+                    for py, pq in target_window:
+                        if (py, pq) not in existing_periods and redis_client.get(f"fin_nodata:tw:{self.symbol}:{py}Q{pq}"):
+                            nodata_periods.add((py, pq))
+                except Exception:
+                    nodata_periods = set()
+            missing_periods = [p for p in target_window if p not in existing_periods and p not in nodata_periods]
+
+        needs_update = (latest_db_val < target_val or q_count < 4 or (self.market == 'tw' and bool(missing_periods)))
+
+        if needs_update:
+            logger.info(
+                f"Data for {self.symbol} ({self.market}) is stale or incomplete "
+                f"(Latest: {latest_db_val}, Count: {q_count}, MissingWindow: {len(missing_periods)}, Target: {target_val}). Updating..."
+            )
             try:
                 if self.market == 'us':
                     from stock_Django.scraper_us import scrape_us_financials
@@ -277,18 +575,11 @@ class FinancialDataLoader:
                     return {"updated": False, "remaining_periods": 0, "scraped_quarters": 0}
                 else:
                     from stock_Django.scraper_tw_pw import scrape_tw_financials_playwright, scrape_tw_financials_multi
-                    all_target_periods = [
-                        (y, q)
-                        for y in range(history_start_year, cur_year + 1)
-                        for q in range(1, 5)
-                        if (y * 10 + q) <= target_val
-                    ]
-                    missing_periods = [p for p in all_target_periods if p not in existing_periods]
                     if not missing_periods:
                         missing_periods = [(target_year, target_q)]
 
                     if latest_db_val == 0 or q_count < 4 or len(missing_periods) > 1:
-                        # 限縮至最新 12 季，並於指定 max_periods 時優先抓取最新缺漏季別以免逾時截斷
+                        # 限縮單次最多補齊 12 季，並於指定 max_periods 時優先抓取最新缺漏季別以免逾時截斷
                         candidate_periods = missing_periods[-12:]
                         if max_periods is not None and max_periods > 0:
                             selected_periods = candidate_periods[-int(max_periods):]
@@ -304,12 +595,28 @@ class FinancialDataLoader:
                             df = scrape_tw_financials_multi(self.symbol, selected_periods)
                     else:
                         remaining = 0
-                        selected_periods = [(target_year, target_q)]
-                        df = scrape_tw_financials_playwright(self.symbol, target_year, target_q)
+                        selected_periods = list(missing_periods)
+                        df = scrape_tw_financials_playwright(self.symbol, selected_periods[0][0], selected_periods[0][1])
+
+                    fetched_periods = set()
+                    if not df.empty and {'year', 'quarter'}.issubset(df.columns):
+                        fetched_periods = {
+                            (int(y), int(q))
+                            for y, q in df[['year', 'quarter']].drop_duplicates().itertuples(index=False, name=None)
+                        }
+
+                    # 對 MOPS 無資料的季別寫入負快取冷卻（24 小時），避免新上市/未申報早期季別反覆空轉
+                    if redis_client is not None and selected_periods:
+                        for py, pq in selected_periods:
+                            if (py, pq) not in fetched_periods:
+                                try:
+                                    redis_client.set(f"fin_nodata:tw:{self.symbol}:{py}Q{pq}", "1", ex=86400)
+                                except Exception:
+                                    pass
 
                     if not df.empty:
                         self.op.bulk_upsert_raw_financials(df, market='tw')
-                        return {"updated": True, "remaining_periods": remaining, "scraped_quarters": len(selected_periods)}
+                        return {"updated": True, "remaining_periods": remaining, "scraped_quarters": len(fetched_periods) or len(selected_periods)}
                     return {"updated": False, "remaining_periods": remaining, "scraped_quarters": 0}
             except Exception as e:
                 logger.error(f"Failed to auto-update {self.symbol}: {e}")
@@ -324,17 +631,36 @@ class FinancialDataLoader:
                 logger.info(f"Skipping financial data update for ETF: {self.symbol}")
             return
         table_name = f"financial_raw_{self.market}"
-        query = f"SELECT MAX(year * 10 + quarter) as latest_val, COUNT(DISTINCT year * 10 + quarter) as q_count FROM {table_name} WHERE symbol = :symbol"
+        existing_periods = set()
         with self.op.engine.connect() as conn:
-            row = conn.execute(text(query), {"symbol": self.symbol}).fetchone()
+            row = conn.execute(
+                text(f"SELECT MAX(year * 10 + quarter) as latest_val, COUNT(DISTINCT year * 10 + quarter) as q_count FROM {table_name} WHERE symbol = :symbol"),
+                {"symbol": self.symbol},
+            ).fetchone()
             latest_db_val = int(row[0]) if row and row[0] and isinstance(row[0], (int, float)) else 0
             q_count = int(row[1]) if row and row[1] and isinstance(row[1], (int, float)) else 0
+            if self.market == 'tw' and latest_db_val > 0:
+                try:
+                    p_rows = conn.execute(
+                        text(f"SELECT DISTINCT year, quarter FROM {table_name} WHERE symbol = :symbol"),
+                        {"symbol": self.symbol},
+                    ).fetchall()
+                    existing_periods = {
+                        (int(r[0]), int(r[1]))
+                        for r in p_rows
+                        if r and len(r) >= 2 and isinstance(r[0], (int, float)) and isinstance(r[1], (int, float))
+                    }
+                except Exception:
+                    existing_periods = set()
 
-        target_year, target_q = get_expected_latest_financial_period(self.market)
+        all_periods, target_year, target_q = build_expected_financial_periods(self.market)
         target_val = target_year * 10 + target_q
+        has_recent_gap = False
+        if self.market == 'tw' and existing_periods:
+            has_recent_gap = any(p not in existing_periods for p in all_periods[-4:])
 
-        if latest_db_val < target_val or q_count < 4:
-            logger.info(f"[Freshness] Financial data for {self.symbol} is stale/incomplete. Triggering background refresh.")
+        if latest_db_val < target_val or q_count < 4 or has_recent_gap:
+            logger.info(f"[Freshness] Financial data for {self.symbol} is stale/incomplete (gap={has_recent_gap}). Triggering background refresh.")
             from stock_Django.data_freshness import trigger_refresh_if_stale
             is_tw = self.market == 'tw'
             trigger_refresh_if_stale(self.full_symbol, is_tw, self.op.engine)
@@ -567,27 +893,20 @@ class FinancialDataLoader:
                 mean_others = float((abs_last_4.sum() - max_abs) / 3.0)
                 if mean_others > 0 and max_abs > 2.5 * mean_others:
                     return float(last_4.iloc[max_iloc])
-            
-            # 判讀是否為年報 (資料間隔約 365 天)
-            is_annual = False
-            if len(df) >= 2:
-                try:
-                    # 使用 pandas 的 diff 計算日期差異
-                    # 注意：df.index 在此處通常是 YYYYQX 格式字串，轉換為 Datetime 判斷間隔
-                    dates = pd.to_datetime([str(i).replace('Q1','-03-31').replace('Q2','-06-30').replace('Q3','-09-30').replace('Q4','-12-31') for i in df.index], errors='coerce')
-                    intervals = dates.to_series().diff().dt.days.dropna()
-                    if not intervals.empty and intervals.mean() > 300:
-                        is_annual = True
-                except:
-                    # Fallback check
-                    is_annual = all(len(str(idx)) == 4 or str(idx).endswith('Q4') for idx in df.index)
-            
+
+            # 嚴格依期別標籤判定年報，移除 intervals.mean() > 300 以免跳季缺口把單季誤當全年年報
+            is_annual = _is_annual_series_index(quarterly_sum.index)
+
             if is_annual:
                 # 若為年報，取最新一期即代表年度數據
-                val = quarterly_sum.iloc[-1]
+                val = float(quarterly_sum.iloc[-1])
             else:
-                # 若為季報，則加總最近四期 (即 TTM)
-                val = quarterly_sum.iloc[-4:].sum()
+                # 若存在多年斷層（如缺少 2024Q1~2026Q1），僅取最新連續季別段並在不足 4 季時等比例年化
+                contiguous = _latest_contiguous_quarter_series(quarterly_sum, max_gap_quarters=2)
+                if 0 < len(contiguous) < 4:
+                    val = float(contiguous.sum()) * (4.0 / len(contiguous))
+                else:
+                    val = float(contiguous.iloc[-4:].sum())
             
             # 關鍵修正：對於美股，SEC 資料單位通常是 Absolute (1) 或 Millions (1,000,000)
             # 如果數值異常小 (例如營收 < 100 萬且市場是美股)，可能是單位問題
@@ -615,11 +934,11 @@ class FinancialDataLoader:
                 'accounts_payable': ["Accounts Payable", "應付帳款", "應付票據及帳款", "流動應付帳款", "應付帳款及票據"],
                 'net_ppe': ["Net PPE", "Property Plant And Equipment Net", "不動產、廠房及設備", "固定資產", "非流動資產-不動產、廠房及設備"],
                 'total_debt': ["Total Debt", "Long Term Debt", "Short Long Term Debt", "短期借款", "應付短期票券", "一年內到期長期負債", "長期借款", "應付公司債", "流動/非流動負債-借款", "非流動負債-借款"],
-                'operating_lease_liability': ["租賃負債-流動", "租賃負債-非流動", "流動租賃負債", "非流動租賃負債", "租賃負債", "Operating Lease Liability", "Lease Liabilities"],
+                'operating_lease_liability': ["租賃負債－流動", "租賃負債-流動", "流動租賃負債", "租賃負債－非流動", "租賃負債-非流動", "非流動租賃負債", "租賃負債", "Operating Lease Liability", "Lease Liabilities"],
                 'preferred_stock': ["特別股股本", "特別股", "Preferred Stock"],
                 'minority_interest': ["非控制權益", "少數股權", "Minority Interest", "非控制權益（淨利）"],
-                'pension_deficit': ["淨確定福利負債-非流動", "淨確定福利負債", "應計退休金負債", "Defined Benefit Obligation"],
-                'share_capital': ["Common Stock", "Common Stock Equity", "股本", "普通股股本", "歸屬於母公司業主之權益總計", "權益總計"],
+                'pension_deficit': ["淨確定福利負債－非流動", "淨確定福利負債-非流動", "淨確定福利負債", "應計退休金負債", "Defined Benefit Obligation"],
+                'share_capital': ["普通股股本", "股本合計", "股本", "Common Stock", "Common Stock Equity", "歸屬於母公司業主之權益合計", "權益總計"],
                 'equity': ["歸屬於母公司業主之權益合計", "權益總額", "歸屬於母公司業主之權益總計", "權益總計", "股東權益合計", "股東權益總計", "Stockholders Equity", "Total Stockholder Equity", "Common Stock Equity"],
                 'retained_earnings': ["Retained Earnings", "保留盈餘", "累積盈餘"],
                 'da': ["Reconciled Depreciation", "Depreciation And Amortization", "Depreciation Amortization Depletion", "折舊及攤銷", "折舊及攤銷費用", "折舊費用", "攤銷費用", "折舊", "攤銷", "折舊及攤銷合計", "折舊及攤銷金額", "折舊、折耗及攤銷"],
@@ -700,8 +1019,16 @@ class FinancialDataLoader:
                 'inventory': get_v_bs(last_bs, m.get('inventory', []), 'inventory'),
                 'accounts_payable': get_v_bs(last_bs, m.get('accounts_payable', []), 'accounts_payable'),
                 'net_ppe': get_v_bs(last_bs, m.get('net_ppe', []), 'net_ppe'),
-                'total_debt': get_v_bs(last_bs, m.get('total_debt', []), 'total_debt'),
-                'operating_lease_liability': get_v_bs(last_bs, m.get('operating_lease_liability', []), 'operating_lease_liability'),
+                'total_debt': _sum_bs_components(
+                    last_bs,
+                    _TW_DEBT_COMPONENT_KEYS if self.market == 'tw' else _US_DEBT_COMPONENT_KEYS,
+                    _TW_DEBT_AGGREGATE_KEYS if self.market == 'tw' else _US_DEBT_AGGREGATE_KEYS,
+                ),
+                'operating_lease_liability': _sum_bs_components(
+                    last_bs,
+                    _TW_LEASE_COMPONENT_KEYS if self.market == 'tw' else _US_LEASE_COMPONENT_KEYS,
+                    _TW_LEASE_AGGREGATE_KEYS if self.market == 'tw' else _US_LEASE_AGGREGATE_KEYS,
+                ),
                 'preferred_stock': get_v_bs(last_bs, m.get('preferred_stock', []), 'preferred_stock'),
                 'minority_interest': get_v_bs(last_bs, m.get('minority_interest', []), 'minority_interest'),
                 'pension_deficit': get_v_bs(last_bs, m.get('pension_deficit', []), 'pension_deficit'),
@@ -731,6 +1058,14 @@ class FinancialDataLoader:
         
         recent_is = is_df.iloc[-4:] # 取最近 4 季 (年化基準)
         recent_cf = cf_df.iloc[-4:] if not cf_df.empty else pd.DataFrame()
+        # 若最近四筆之間有超過 2 季以上之歷史斷層，先取最新連續期間供利潤率估算，避免遠年與今年混合
+        contig_idx = _latest_contiguous_quarter_series(pd.Series(range(len(recent_is)), index=recent_is.index), max_gap_quarters=2).index
+        if len(contig_idx) > 0:
+            recent_is = recent_is.loc[contig_idx]
+            if not recent_cf.empty:
+                cf_common = [idx for idx in contig_idx if idx in recent_cf.index]
+                if cf_common:
+                    recent_cf = recent_cf.loc[cf_common]
         last_bs = bs_df.iloc[-1]
         
         def get_sum(df, keys):
@@ -782,11 +1117,15 @@ class FinancialDataLoader:
         da_ratio = max(min(float(da_ratio), 0.5), 0.01) 
         capex_ratio = max(min(float(capex_ratio), 0.6), 0.01) # 限制資本支出比例上限
         
-        # 營運資本比率 (基於最新推算年化營收)
-        # 偵測是年報還是季報：如果最近一期的 index 都是 Q4，視為年報
-        last_rev = rev_series.iloc[-1]
-        is_annual = all(str(idx).endswith('Q4') for idx in recent_is.index)
-        last_rev_annual = last_rev if is_annual else (last_rev * 4)
+        # 營運資本比率 (基於與 extract_projection_start 一致的年化營收基準)
+        last_rev = float(rev_series.iloc[-1])
+        is_annual = _is_annual_series_index(recent_is.index)
+        is_cum_q4 = (
+            str(recent_is.index[-1]).upper().endswith('Q4')
+            and len(rev_series) >= 4
+            and abs(last_rev) > 2.5 * max(float((rev_series.abs().sum() - abs(last_rev)) / 3.0), 1e-9)
+        )
+        last_rev_annual = last_rev if (is_annual or is_cum_q4) else (last_rev * 4.0)
         
         def get_bs_val(series, keys):
             for k in keys:
@@ -856,31 +1195,42 @@ class FinancialDataLoader:
         rev = rev[rev > 0]
         if rev.empty: return pd.Series([0.05])
 
-        # 如果只有兩筆且時間間隔過大，需要年化
-        if len(rev) == 2:
-            # 解析日期，例如 2023Q3 vs 2025Q3
-            d1 = rev.index[0]
-            d2 = rev.index[1]
-            try:
-                q1 = int(d1[:4]) * 4 + int(d1[-1])
-                q2 = int(d2[:4]) * 4 + int(d2[-1])
-                num_quarters = q2 - q1
+        # 嚴格依年季鍵 (year, quarter) 匹配去年同期計算 YoY，禁止位置位移 pct_change(4) 將多年斷層誤算成單年成長
+        period_rev: Dict[Tuple[int, int], float] = {}
+        for idx, val in rev.items():
+            parsed = _parse_year_quarter_label(idx)
+            f_val = clean_finite_float(val, round_digits=6)
+            if parsed is not None and f_val is not None and f_val > 0:
+                period_rev[parsed] = float(f_val)
+
+        if _is_annual_series_index(rev.index):
+            yoy_vals = []
+            for (y, q) in sorted(period_rev.keys()):
+                if (y - 1, q) in period_rev:
+                    yoy_vals.append((period_rev[(y, q)] / period_rev[(y - 1, q)]) - 1.0)
+            growth = pd.Series(yoy_vals)
+        else:
+            yoy_vals = []
+            for (y, q) in sorted(period_rev.keys()):
+                if (y - 1, q) in period_rev:
+                    yoy_vals.append((period_rev[(y, q)] / period_rev[(y - 1, q)]) - 1.0)
+            growth = pd.Series(yoy_vals)
+
+        # 若無精確同期資料且至少兩筆遠期紀錄，則以相鄰間隔進行幾何年化（保留單純缺失時的退化估計）
+        if growth.empty and len(rev) >= 2:
+            d1 = rev.index[-2]
+            d2 = rev.index[-1]
+            p1 = _parse_year_quarter_label(d1)
+            p2 = _parse_year_quarter_label(d2)
+            if p1 is not None and p2 is not None:
+                num_quarters = (p2[0] * 4 + p2[1]) - (p1[0] * 4 + p1[1])
                 if num_quarters > 0:
-                    total_growth = rev.iloc[1] / rev.iloc[0]
-                    # 年化成長率：(total_growth ^ (4 / num_quarters)) - 1
-                    annual_growth = (total_growth ** (4 / num_quarters)) - 1
-                    # 限制在合理範圍 [-50%, +100%]
+                    total_growth = float(rev.iloc[-1]) / float(rev.iloc[-2])
+                    annual_growth = (total_growth ** (4.0 / num_quarters)) - 1.0
                     annual_growth = max(min(annual_growth, 1.0), -0.5)
                     return pd.Series([annual_growth])
-            except: pass
 
-        if len(rev) >= 4:
-            growth = rev.pct_change(4).dropna()
-        else:
-            growth = rev.pct_change().dropna()
-            
         # 清洗 growth：移除 inf 並限制範圍
-        import numpy as np
         growth = growth.replace([np.inf, -np.inf], np.nan).dropna()
         # 限制在合理範圍 [-50%, +200%]，防止極端值毀掉模型
         growth = growth.clip(lower=-0.5, upper=2.0)
@@ -888,28 +1238,16 @@ class FinancialDataLoader:
         return growth if not growth.empty else pd.Series([0.05])
 
     def _get_shares_outstanding(self):
-        """估計發行股數 (絕對單位)"""
-        table_name = f"financial_raw_{self.market}"
-        
-        if self.market == 'tw':
-            query = f"SELECT item_name, amount FROM {table_name} WHERE symbol = :symbol AND statement_type = 'BS' AND (item_name LIKE '%%股本%%' OR item_name LIKE '%%CommonStock%%') ORDER BY year DESC, quarter DESC LIMIT 10"
-        else:
-            # 美股優先找 SharesOutstanding 或 WeightedAverage
-            query = f"SELECT item_name, amount FROM {table_name} WHERE symbol = :symbol AND (item_name LIKE '%%CommonStockSharesOutstanding%%' OR item_name LIKE '%%WeightedAverageNumberOfSharesOutstandingBasic%%') ORDER BY year DESC, quarter DESC LIMIT 5"
+        """估計發行股數 (絕對單位)，與 WACCCalculator 共用精確股本優先序（排除預收股本）。"""
+        try:
+            with self.op.engine.connect() as conn:
+                shares = query_shares_outstanding_from_db(conn, self.symbol, self.market)
+                if shares and shares > 0:
+                    return float(shares)
+        except Exception as e:
+            logger.warning(f"Error querying shares outstanding for {self.symbol}: {e}")
 
-        with self.op.engine.connect() as conn:
-            df = pd.read_sql(text(query), conn, params={"symbol": self.symbol})
-            
-        if not df.empty:
-            if self.market == 'tw':
-                for _, row in df.iterrows():
-                    if any(x in row['item_name'] for x in ["普通股", "股本"]):
-                        return (row['amount'] * 1000) / 10 
-            else:
-                # 美股直接回傳第一筆找到的數目
-                return float(df.iloc[0]['amount'])
-
-        return 1e9 # 預設值
+        return 1e9  # 預設值
 
     def get_currency(self):
         return 'TWD' if self.market == 'tw' else 'USD'

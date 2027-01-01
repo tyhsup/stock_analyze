@@ -1,9 +1,18 @@
-import pandas as pd
 import logging
 from sqlalchemy import text
 from stock_Django.mySQL_OP import OP_Fun
+from valuation.services.financial_data import (
+    query_shares_outstanding_from_db,
+    query_interest_bearing_debt_from_db,
+)
+from valuation.services.wacc_guardrail import (
+    WACCGuardrail,
+    DEFAULT_TW_RISK_FREE_RATE,
+    DEFAULT_US_RISK_FREE_RATE,
+)
 
 logger = logging.getLogger(__name__)
+
 
 class WACCCalculator:
     def __init__(self, ticker_symbol):
@@ -22,79 +31,74 @@ class WACCCalculator:
             self.market = 'us'
             self.symbol = temp_symbol
             self.ticker_symbol = temp_symbol
-            
+
         self.op = OP_Fun()
         self.info = self._get_info_from_local()
-        
+
     def _get_info_from_local(self):
-        """從本地資料庫獲取市值、負債等關鍵數據"""
+        """從本地資料庫獲取市值與純附息債務等關鍵數據"""
         logger.info(f"Fetching WACC market data for {self.symbol} from local DB...")
-        
-        # 1. 獲取最新股價 (stock_cost 使用帶有 .TW 的完整代碼)
+
+        # 1. 獲取最新股價 (stock_cost 使用帶有 .TW / .TWO 的完整代碼)
         price_table = "stock_cost" if self.market == 'tw' else "stock_cost_us"
         query_price = text(f"SELECT Close FROM {price_table} WHERE number = :symbol ORDER BY Date DESC LIMIT 1")
-        
-        # 2. 獲取股本 (financial_raw_tw 使用純數字代碼)
-        fin_table = f"financial_raw_{self.market}"
-        if self.market == 'tw':
-            query_shares = text(f"SELECT amount FROM {fin_table} WHERE symbol = :symbol AND statement_type = 'BS' AND (item_name LIKE '%%普通股%%' OR item_name LIKE '%%股本%%') ORDER BY year DESC, quarter DESC LIMIT 1")
-        else:
-            query_shares = text(f"SELECT amount FROM {fin_table} WHERE symbol = :symbol AND (item_name LIKE '%%CommonStockSharesOutstanding%%' OR item_name LIKE '%%WeightedAverageNumberOfSharesOutstandingBasic%%') ORDER BY year DESC, quarter DESC LIMIT 1")
-            
-        # 3. 獲取總負債
-        if self.market == 'tw':
-            query_debt = text(f"SELECT amount FROM {fin_table} WHERE symbol = :symbol AND statement_type = 'BS' AND (item_name LIKE '%%負債總額%%' OR item_name LIKE '%%負債總計%%') ORDER BY year DESC, quarter DESC LIMIT 1")
-        else:
-            query_debt = text(f"SELECT amount FROM {fin_table} WHERE symbol = :symbol AND item_name LIKE '%%TotalLiabilities%%' ORDER BY year DESC, quarter DESC LIMIT 1")
 
         info = {
             'beta': 1.0,
             'marketCap': None,
-            'totalDebt': 0,
+            'totalDebt': 0.0,
             'currency': 'TWD' if self.market == 'tw' else 'USD',
-            'currentPrice': 0,
+            'currentPrice': 0.0,
             'sharesOutstanding': 100e6
         }
 
         try:
             with self.op.engine.connect() as conn:
-                # 執行查詢
-                # 注意：price 查詢使用 self.ticker_symbol (2330.TW), fin 查詢使用 self.symbol (2330)
                 p_row = conn.execute(query_price, {"symbol": self.ticker_symbol}).fetchone()
-                s_row = conn.execute(query_shares, {"symbol": self.symbol}).fetchone()
-                d_row = conn.execute(query_debt, {"symbol": self.symbol}).fetchone()
-                
-                if p_row:
+                if p_row and p_row[0] is not None:
                     info['currentPrice'] = float(p_row[0])
-                
-                if s_row:
-                    raw_shares = float(s_row[0])
-                    if self.market == 'tw':
-                        # 台股股本單位為「千元」，除以面額 10 元 = 股數
-                        info['sharesOutstanding'] = (raw_shares * 1000) / 10
-                    else:
-                        info['sharesOutstanding'] = raw_shares
-                
-                if d_row:
-                    raw_debt = float(d_row[0])
-                    info['totalDebt'] = raw_debt * 1000 if self.market == 'tw' else raw_debt
-                
-                # 計算市值
+
+                shares = query_shares_outstanding_from_db(conn, self.symbol, self.market)
+                if shares and shares > 0:
+                    info['sharesOutstanding'] = float(shares)
+
+                debt = query_interest_bearing_debt_from_db(conn, self.symbol, self.market)
+                if debt and debt > 0:
+                    info['totalDebt'] = float(debt)
+
                 if info['currentPrice'] > 0:
                     info['marketCap'] = info['currentPrice'] * info['sharesOutstanding']
-                
+
         except Exception as e:
             logger.error(f"Error fetching local WACC data for {self.symbol}: {e}")
 
         # 保底市值
         if info['marketCap'] is None:
             info['marketCap'] = 10e9
-            
+
         return info
 
-    def get_risk_free_rate(self):
-        """返回固定無風險利率 (4.2%)，避免 API 阻擋"""
-        return 0.042
+    def get_risk_free_rate(self) -> float:
+        """依據市場區分動態無風險利率：台股採台灣 1.75% 基準，美股優先讀取 macro_data_us.US_10Y_BOND 並以 4.2% 保底。"""
+        if self.market == 'tw':
+            validated_rf, _, _ = WACCGuardrail.validate_rf(DEFAULT_TW_RISK_FREE_RATE, market='tw')
+            return float(validated_rf)
+
+        rf_val = DEFAULT_US_RISK_FREE_RATE
+        try:
+            with self.op.engine.connect() as conn:
+                row = conn.execute(
+                    text("SELECT value FROM macro_data_us WHERE metric = 'US_10Y_BOND' ORDER BY date DESC LIMIT 1")
+                ).fetchone()
+                if row and row[0] is not None:
+                    raw = float(row[0])
+                    if raw > 0:
+                        rf_val = (raw / 100.0) if raw > 0.5 else raw
+        except Exception as e:
+            logger.debug(f"US risk-free rate DB lookup fallback to default: {e}")
+
+        validated_rf, _, _ = WACCGuardrail.validate_rf(rf_val, market='us')
+        return float(validated_rf)
 
     def calculate_cost_of_equity(self):
         rf = self.get_risk_free_rate()

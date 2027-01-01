@@ -253,12 +253,39 @@ def check_financial_freshness(engine, ticker: str, is_tw: bool) -> tuple[bool, s
             latest_val = int(latest_raw or 0)
             q_count = int(count_raw or 0)
 
-        from valuation.services.financial_data import get_expected_latest_financial_period
-        target_y, target_q = get_expected_latest_financial_period("tw" if is_tw else "us")
+        from valuation.services.financial_data import build_expected_financial_periods
+        all_expected, target_y, target_q = build_expected_financial_periods("tw" if is_tw else "us")
         target_val = target_y * 10 + target_q
-        if latest_val >= target_val and q_count >= 4:
-            return True, str(latest_val)
-        return False, str(latest_val)
+        if latest_val < target_val or q_count < 4:
+            return False, str(latest_val)
+
+        if is_tw:
+            try:
+                with engine.connect() as conn:
+                    p_rows = conn.execute(
+                        text(f"SELECT DISTINCT year, quarter FROM {table} WHERE symbol = :sym"),
+                        {"sym": clean_sym},
+                    ).fetchall()
+                existing_periods = {
+                    (int(r[0]), int(r[1]))
+                    for r in p_rows
+                    if r and len(r) >= 2 and isinstance(r[0], (int, float)) and isinstance(r[1], (int, float))
+                }
+                redis_client = _get_redis_client()
+                for py, pq in all_expected[-4:]:
+                    if (py, pq) not in existing_periods:
+                        is_nodata = False
+                        if redis_client is not None:
+                            try:
+                                is_nodata = bool(redis_client.get(f"fin_nodata:tw:{clean_sym}:{py}Q{pq}"))
+                            except Exception:
+                                is_nodata = False
+                        if not is_nodata:
+                            return False, f"{latest_val}_gap"
+            except Exception as gap_exc:
+                logger.debug(f"Financial gap check skipped for {ticker}: {gap_exc}")
+
+        return True, str(latest_val)
     except Exception as exc:
         logger.warning(f"Financial freshness check failed for {ticker}: {exc}")
     return True, None

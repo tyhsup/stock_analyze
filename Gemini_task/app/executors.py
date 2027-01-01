@@ -53,7 +53,7 @@ def execute_tw_stock_cost(remarks: str = None):
             logger.info("開始更新全台股股價 (上市及上櫃)")
             manager.update_all_cost()
             
-    _healing_scheduler.execute_with_healing(_task)
+    _healing_scheduler.execute_with_healing(_task, breaker_key="tw_stock_cost")
 
 def execute_us_stock_cost(remarks: str = None):
     """
@@ -83,7 +83,7 @@ def execute_us_stock_cost(remarks: str = None):
             logger.info("開始更新全美股股價")
             manager.update_us_cost()
             
-    _healing_scheduler.execute_with_healing(_task)
+    _healing_scheduler.execute_with_healing(_task, breaker_key="us_stock_cost")
 
 def execute_twse_investor(remarks: str = None):
     """
@@ -101,7 +101,7 @@ def execute_twse_investor(remarks: str = None):
             save_margin_data_to_db(margin_rows)
         invalidate_chip_caches(None)
 
-    _healing_scheduler.execute_with_healing(_task)
+    _healing_scheduler.execute_with_healing(_task, breaker_key="twse_investor")
 
 def execute_tpex_investor(remarks: str = None):
     """
@@ -115,7 +115,7 @@ def execute_tpex_investor(remarks: str = None):
         manager.update_all_tpex_investors()
         invalidate_chip_caches(None)
 
-    _healing_scheduler.execute_with_healing(_task)
+    _healing_scheduler.execute_with_healing(_task, breaker_key="tpex_investor")
 
 def execute_us_investor(remarks: str = None):
     """
@@ -162,7 +162,7 @@ def execute_us_investor(remarks: str = None):
         manager.update_investor_db(tickers)
         invalidate_chip_caches(None)
 
-    _healing_scheduler.execute_with_healing(_task)
+    _healing_scheduler.execute_with_healing(_task, breaker_key="us_investor")
 
 
 def execute_tw_margin_sync(remarks: str = None):
@@ -177,7 +177,7 @@ def execute_tw_margin_sync(remarks: str = None):
         invalidate_chip_caches(None)
         logger.info(f"全市場融資融券同步完成: {res}")
 
-    _healing_scheduler.execute_with_healing(_task)
+    _healing_scheduler.execute_with_healing(_task, breaker_key="tw_margin_sync")
 
 
 def execute_tdcc_distribution(remarks: str = None):
@@ -190,7 +190,7 @@ def execute_tdcc_distribution(remarks: str = None):
             raise RuntimeError("TDCC 集保股權分散表下載或解析失敗")
         invalidate_chip_caches(None)
 
-    _healing_scheduler.execute_with_healing(_task)
+    _healing_scheduler.execute_with_healing(_task, breaker_key="tdcc_distribution")
 
 
 def execute_sec_13f_sync(remarks: str = None):
@@ -211,7 +211,7 @@ def execute_sec_13f_sync(remarks: str = None):
             svc.sync_institution_13f(cik, quarters_limit=1)
             time.sleep(random.uniform(2.5, 4.5))
 
-    _healing_scheduler.execute_with_healing(_task)
+    _healing_scheduler.execute_with_healing(_task, breaker_key="sec_13f_sync")
 
 
 def execute_tw_stock_price_only(remarks: str = None):
@@ -341,7 +341,7 @@ def execute_tw_listed_list_update(remarks: str = None):
             market_label="上市",
         )
 
-    return _healing_scheduler.execute_with_healing(_task)
+    return _healing_scheduler.execute_with_healing(_task, breaker_key="tw_listed_list_update")
 
 
 def execute_tw_otc_list_update(remarks: str = None):
@@ -356,7 +356,7 @@ def execute_tw_otc_list_update(remarks: str = None):
             market_label="上櫃",
         )
 
-    return _healing_scheduler.execute_with_healing(_task)
+    return _healing_scheduler.execute_with_healing(_task, breaker_key="tw_otc_list_update")
 
 
 def execute_us_stock_list_update(remarks: str = None):
@@ -390,7 +390,7 @@ def execute_us_stock_list_update(remarks: str = None):
             logger.warning(f"順帶補充美股 metadata 失敗 (不中斷清單任務): {meta_err}")
         return summary
 
-    return _healing_scheduler.execute_with_healing(_task)
+    return _healing_scheduler.execute_with_healing(_task, breaker_key="us_stock_list_update")
 
 
 def execute_us_metadata_enrichment(remarks: str = None):
@@ -404,7 +404,7 @@ def execute_us_metadata_enrichment(remarks: str = None):
         logger.info(f"[Metadata] 美股產業資訊補充結果: {res}")
         return res
 
-    return _healing_scheduler.execute_with_healing(_task)
+    return _healing_scheduler.execute_with_healing(_task, breaker_key="us_metadata_enrichment")
 
 def execute_sync_notebooklm(remarks: str = None):
     """
@@ -619,18 +619,20 @@ def execute_sync_notebooklm(remarks: str = None):
 
 def execute_update_macro_data(remarks: str = None):
     """
-    宏觀總體經濟數據 (FRED & 台灣央行) 更新任務執行器
-    remarks 可以為 "us", "tw" 或空 (代表兩者都更新)。
+    宏觀總體經濟數據 (FRED & 台灣央行/主計總處) 更新任務執行器
+    remarks 可以為 "us", "tw" 或空 (代表兩者都更新)，依市場隔離獨立斷路器。
     """
+    country = (remarks or "").strip().lower()
+    breaker_key = f"update_macro_data_{country}" if country in ("us", "tw") else "update_macro_data"
+
     def _task():
-        country = (remarks or "").strip().lower()
         from django.core.management import call_command
         logger.info(f"開始更新總體經濟數據，國家篩選: {country or '全部'}")
         if country in ["us", "tw"]:
             call_command('update_macro_data', country=country)
         else:
             call_command('update_macro_data')
-    _healing_scheduler.execute_with_healing(_task)
+    return _healing_scheduler.execute_with_healing(_task, breaker_key=breaker_key)
 
 
 def _get_taipei_today_str() -> str:
@@ -986,7 +988,7 @@ def execute_daily_news_update(remarks: str = None, market_filter: str = "all"):
         logger.info(f"[DailyNews] {summary_msg}")
         return summary_msg
 
-    return _healing_scheduler.execute_with_healing(_task)
+    return _healing_scheduler.execute_with_healing(_task, breaker_key=f"daily_news_update_{market_filter}")
 
 
 def _ensure_django_ready() -> None:
@@ -1332,7 +1334,7 @@ def execute_tw_fundamental_update(remarks: str = None):
         logger.info(f"[Fundamental-TW] 任務完成: {res}")
         return res
 
-    return _healing_scheduler.execute_with_healing(_task)
+    return _healing_scheduler.execute_with_healing(_task, breaker_key="tw_fundamental_update")
 
 
 def execute_us_fundamental_update(remarks: str = None):
@@ -1346,7 +1348,7 @@ def execute_us_fundamental_update(remarks: str = None):
         logger.info(f"[Fundamental-US] 任務完成: {res}")
         return res
 
-    return _healing_scheduler.execute_with_healing(_task)
+    return _healing_scheduler.execute_with_healing(_task, breaker_key="us_fundamental_update")
 
 
 def execute_fundamental_update(remarks: str = None):
@@ -1378,7 +1380,7 @@ def execute_fundamental_update(remarks: str = None):
         logger.info(f"[Fundamental] 綜合基本面任務完成: {results}")
         return results
 
-    return _healing_scheduler.execute_with_healing(_task)
+    return _healing_scheduler.execute_with_healing(_task, breaker_key="fundamental_update")
 
 
 # 任務執行器對照表

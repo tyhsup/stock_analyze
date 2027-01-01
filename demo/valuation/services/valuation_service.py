@@ -7,6 +7,8 @@ from .assumptions import Assumptions
 from .projection import FinancialProjector
 from .relative_valuation import RelativeValuator
 
+from stock_Django.http_security import json_safe_value
+
 logger = logging.getLogger(__name__)
 
 class ValuationService:
@@ -74,8 +76,9 @@ class ValuationService:
             assumptions.capex_as_pct_sales = hist_ratios.get('capex_as_pct_revenue', 0.03)
             assumptions.depreciation_as_pct_revenue = hist_ratios.get('da_as_pct_revenue', 0.03)
             
-            # 4.1 驗證並約束永續期成長率天花板 (g <= Rf)
-            risk_free_rate = assumptions.risk_free_rate
+            # 4.1 驗證並約束永續期成長率天花板 (g <= Rf)，採用與市場對齊的無風險利率基準
+            risk_free_rate = float(wacc_results.get('risk_free_rate', wacc_calc.get_risk_free_rate()))
+            assumptions.risk_free_rate = risk_free_rate
             g_capped = assumptions.validate_terminal_growth(risk_free_rate)
 
             # 4.2 估計 ROIC (若無足夠投資資本數據則預設合理水平 12%)
@@ -166,12 +169,23 @@ class ValuationService:
                 operating_lease_liability=op_leases,
                 preferred_stock=pref_stock,
                 minority_interest=min_interest,
-                pension_deficit=pension_def
+                pension_deficit=pension_def,
+                risk_free_rate=risk_free_rate,
             )
 
             implied_price_dcf = solve_res['implied_price']
             shares = solve_res['diluted_shares']
             wacc = solve_res['converged_wacc']
+
+            from .wacc_guardrail import WACCGuardrail
+            converged_guardrail = WACCGuardrail.validate_and_clamp(
+                raw_wacc=wacc,
+                base_wacc=base_wacc,
+                rf=risk_free_rate,
+                g=g_capped,
+                market=loader.market,
+            )
+            wacc = converged_guardrail.wacc
 
             # 重新計算收斂後之 EV, TV 與完整 EV-to-Equity Bridge
             enterprise_value, terminal_value, pv_tv = evaluate_dcf_flow(
@@ -349,10 +363,13 @@ class ValuationService:
                 is_mid_year=is_mid_year
             )
 
-            # Phase 6: WACC 防護閥狀態與異常原因
-            is_wacc_flagged = bool(wacc_results.get('is_flagged', False))
-            wacc_flag_reasons = list(wacc_results.get('flag_reasons', []))
-            wacc_guardrail_dict = wacc_results.get('wacc_guardrail', {})
+            # Phase 6: WACC 防護閥狀態與異常原因（同時彙整初始與收斂後 WACC 防護檢查結果）
+            merged_flag_reasons = list(dict.fromkeys(
+                list(wacc_results.get('flag_reasons', [])) + list(converged_guardrail.flag_reasons or [])
+            ))
+            is_wacc_flagged = bool(wacc_results.get('is_flagged', False) or converged_guardrail.is_flagged)
+            wacc_flag_reasons = merged_flag_reasons
+            wacc_guardrail_dict = converged_guardrail.to_dict()
 
             results = {
                 "symbol": ticker_symbol,
@@ -464,7 +481,7 @@ class ValuationService:
             except Exception as scd_err:
                 logger.warning(f"SCD2 快照儲存失敗 (非致命): {scd_err}")
 
-            return results
+            return json_safe_value(results, round_digits=6)
             
         except Exception as e:
             logger.error(f"Valuation failed for {ticker_symbol}: {e}", exc_info=True)

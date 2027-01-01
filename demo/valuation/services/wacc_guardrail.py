@@ -14,6 +14,8 @@ MAX_WACC_LIMIT: float = 0.20   # 20.0% 最高資本成本上限，防止過度�
 MIN_RF_LIMIT: float = 0.005    # 0.5% 無風險利率最低底線
 MAX_RF_LIMIT: float = 0.080    # 8.0% 無風險利率最高上限
 MIN_WACC_RF_SPREAD: float = 0.005  # 0.5% WACC 與無風險利率之最小價差 (Equity/Debt Risk Premium)
+DEFAULT_TW_RISK_FREE_RATE: float = 0.0175  # 1.75% 台灣無風險利率基準
+DEFAULT_US_RISK_FREE_RATE: float = 0.042   # 4.20% 美國十年期公債無風險基準
 DEFAULT_FALLBACK_WACC: float = 0.085  # 8.5% 歷史長期加權平均預設資本成本
 
 

@@ -221,9 +221,12 @@ def scrape_tw_financials_multi(symbol, periods: list):
 
                         try:
                             page.wait_for_selector(
-                                'table.hasBorder, table:has-text("會計項目"), table:has-text("項目")',
+                                'table.hasBorder, table:has-text("會計項目"), table:has-text("項目"), :text-is("查無資料")',
                                 timeout=15000,
                             )
+                            if page.locator(':text-is("查無資料")').count() > 0:
+                                logger.info(f"No data found on MOPS for {symbol} {year}Q{quarter} {stmt_type}")
+                                continue
                         except Exception:
                             continue
 

@@ -958,5 +958,149 @@ class Phase7FullSystemE2EAndPerformanceTest(TestCase):
         self.assertEqual(us_rf, 0.042)
 
 
+class WACCSharesGapAndSolverAlignmentTest(TestCase):
+    """驗證預收股本排除、附息債務累加、分市場 Rf、Solver 下限對齊與缺季 TTM 防護。"""
+
+    def test_tw_shares_priority_and_interest_debt_sum(self):
+        from unittest.mock import MagicMock, patch
+        import pandas as pd
+        from sqlalchemy import create_engine, text
+        from valuation.services.financial_data import (
+            query_shares_outstanding_from_db,
+            query_interest_bearing_debt_from_db,
+            FinancialDataLoader,
+        )
+
+        engine = create_engine("sqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE financial_raw_tw (symbol TEXT, year INTEGER, quarter INTEGER, statement_type TEXT, item_name TEXT, amount REAL)"))
+            # 刻意將預收股本與約當股數擺在最前面，模擬 2368.TW 2026Q3 情境
+            conn.execute(text("""
+                INSERT INTO financial_raw_tw VALUES
+                ('2368', 2026, 3, 'BS', '預收股本', 76620.0),
+                ('2368', 2026, 3, 'BS', '預收股款（權益項下）之約當發行股數（單位：股）', 7661999.0),
+                ('2368', 2026, 3, 'BS', '待註銷股本股數（單位：股）', 0.0),
+                ('2368', 2026, 3, 'BS', '股本合計', 5324513.0),
+                ('2368', 2026, 3, 'BS', '普通股股本', 5247893.0),
+                ('2368', 2026, 3, 'BS', '應付帳款', 21195335.0),
+                ('2368', 2026, 3, 'BS', '負債總額', 57694798.0),
+                ('2368', 2026, 3, 'BS', '短期借款', 5743993.0),
+                ('2368', 2026, 3, 'BS', '長期借款', 7203198.0),
+                ('2368', 2026, 3, 'BS', '租賃負債－流動', 54894.0),
+                ('2368', 2026, 3, 'BS', '租賃負債－非流動', 482247.0)
+            """))
+
+            shares = query_shares_outstanding_from_db(conn, "2368", market="tw")
+            debt_with_lease = query_interest_bearing_debt_from_db(conn, "2368", market="tw", include_lease=True)
+            debt_no_lease = query_interest_bearing_debt_from_db(conn, "2368", market="tw", include_lease=False)
+
+        self.assertAlmostEqual(shares, 524789300.0, places=2)
+        self.assertAlmostEqual(debt_no_lease, (5743993.0 + 7203198.0) * 1000.0, places=2)
+        self.assertAlmostEqual(debt_with_lease, (5743993.0 + 7203198.0 + 54894.0 + 482247.0) * 1000.0, places=2)
+
+        # 驗證 extract_projection_start 不漏計長期借款與全形租賃負債
+        loader = FinancialDataLoader.__new__(FinancialDataLoader)
+        loader.op = MagicMock(engine=engine)
+        loader.symbol = "2368"
+        loader.full_symbol = "2368.TW"
+        loader.market = "tw"
+        loader.is_etf = False
+
+        is_df = pd.DataFrame(
+            {"營業收入合計": [24.28e9, 29.57e9], "營業利益（損失）": [6.42e9, 8.75e9], "本期淨利（淨損）": [4.78e9, 6.39e9]},
+            index=["2026Q2", "2026Q3"],
+        )
+        # 含前斷層 2023 年資料，驗證不被 intervals.mean()>300 誤判成年報或除到 2023 成長率
+        is_df_gapped = pd.DataFrame(
+            {
+                "營業收入合計": [6.93e9, 8.25e9, 30.04e9, 24.28e9, 29.57e9],
+                "營業利益（損失）": [1.04e9, 1.66e9, 5.14e9, 6.42e9, 8.75e9],
+                "本期淨利（淨損）": [0.82e9, 1.16e9, 3.53e9, 4.78e9, 6.39e9],
+            },
+            index=["2023Q2", "2023Q3", "2023Q4", "2026Q2", "2026Q3"],
+        )
+        bs_df = pd.DataFrame(
+            {
+                "現金及約當現金": [22.999e9],
+                "應收帳款淨額": [42.498e9],
+                "存貨": [16.032e9],
+                "應付帳款": [21.195e9],
+                "短期借款": [5.744e9],
+                "長期借款": [7.203e9],
+                "租賃負債－流動": [0.055e9],
+                "租賃負債－非流動": [0.482e9],
+                "普通股股本": [5.248e9],
+                "權益總額": [53.411e9],
+            },
+            index=["2026Q3"],
+        )
+        cf_df = pd.DataFrame(
+            {"取得不動產、廠房及設備": [-0.5e9, -0.6e9, -2.0e9, -4.0e9, -4.5e9], "折舊及攤銷": [0.2e9, 0.2e9, 0.8e9, 0.7e9, 0.8e9]},
+            index=["2023Q2", "2023Q3", "2023Q4", "2026Q2", "2026Q3"],
+        )
+        with patch.object(loader, "get_full_financials", return_value=(is_df_gapped, bs_df, cf_df)):
+            start = loader.extract_projection_start()
+            ratios = loader.calculate_historical_ratios()
+            growth = loader.get_historical_growth_rates()
+
+        self.assertAlmostEqual(start["shares_outstanding"], 524789300.0, places=2)
+        self.assertAlmostEqual(start["total_debt"], (5.744 + 7.203) * 1e9, places=2)
+        self.assertAlmostEqual(start["operating_lease_liability"], (0.055 + 0.482) * 1e9, places=2)
+        # 2026Q2+2026Q3 年化營收應約 (24.28+29.57)*2 = 107.70B，而非誤判成單季 29.57B
+        self.assertAlmostEqual(start["revenue"], (24.28e9 + 29.57e9) * 2.0, delta=1e6)
+        self.assertLess(ratios["ar_as_pct_revenue"], 0.5)
+        # 跨 3 年跳季僅相鄰最後兩筆不應直接照 2023Q2 vs 2026Q2 算成 +200%
+        self.assertLessEqual(float(growth.mean()), 1.0)
+        engine.dispose()
+
+    def test_wacc_dynamic_rf_and_solver_floor_alignment(self):
+        from unittest.mock import MagicMock
+        from sqlalchemy import create_engine, text
+        from valuation.services.wacc_calc import WACCCalculator
+        from valuation.services.iterative_solver import IterativeDCFSolver
+
+        engine = create_engine("sqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE macro_data_us (date TEXT, metric TEXT, value REAL)"))
+            conn.execute(text("INSERT INTO macro_data_us VALUES ('2026-11-01', 'US_10Y_BOND', 4.35)"))
+
+        wc_tw = WACCCalculator.__new__(WACCCalculator)
+        wc_tw.market = "tw"
+        wc_tw.op = MagicMock(engine=engine)
+        self.assertAlmostEqual(wc_tw.get_risk_free_rate(), 0.0175, places=6)
+
+        wc_us = WACCCalculator.__new__(WACCCalculator)
+        wc_us.market = "us"
+        wc_us.op = MagicMock(engine=engine)
+        self.assertAlmostEqual(wc_us.get_risk_free_rate(), 0.0435, places=6)
+
+        # IterativeDCFSolver 必須尊重 Rf + min_rf_spread 下限 (如 US Rf=4.5% -> WACC >= 5.0%)
+        solver = IterativeDCFSolver(max_iter=10, min_wacc=0.03, max_wacc=0.20)
+        res = solver.solve(
+            initial_price=100.0,
+            basic_shares=1000.0,
+            total_debt=900000.0,
+            cash=0.0,
+            cost_of_equity=0.09,
+            cost_of_debt=0.035,
+            tax_rate=0.21,
+            discount_fn=lambda w: (100000.0 / max(w, 0.01), 50000.0, 30000.0),
+            risk_free_rate=0.045,
+            min_rf_spread=0.005,
+        )
+        self.assertGreaterEqual(res["converged_wacc"], 0.05)
+
+        # Evaluator 邊界案例：台股 raw_wacc=1.2% 低於 Rf=1.75%+0.5% 時，必須觸發防護告警並截斷至下限 3.0%
+        from valuation.services.wacc_guardrail import WACCGuardrail
+        with self.assertLogs("valuation.services.wacc_guardrail", level="WARNING") as cm:
+            tw_guard = WACCGuardrail.validate_and_clamp(raw_wacc=0.012, rf=0.0175, g=0.015, market="tw")
+        self.assertTrue(tw_guard.is_flagged)
+        self.assertGreaterEqual(tw_guard.wacc, 0.03)
+        self.assertTrue(any("BELOW_LOWER_BOUND" in r for r in tw_guard.flag_reasons))
+        self.assertGreater(len(cm.output), 0)
+        engine.dispose()
+
+
+
 
 

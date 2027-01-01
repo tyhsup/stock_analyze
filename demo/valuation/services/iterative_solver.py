@@ -138,7 +138,9 @@ class IterativeDCFSolver:
         preferred_stock: float = 0.0,
         minority_interest: float = 0.0,
         pension_deficit: float = 0.0,
-        net_debt: Optional[float] = None
+        net_debt: Optional[float] = None,
+        risk_free_rate: Optional[float] = None,
+        min_rf_spread: float = 0.005,
     ) -> Dict[str, Any]:
         """
         執行資本結構迭代求解。
@@ -179,6 +181,11 @@ class IterativeDCFSolver:
         # 資本結構中將附息債務與資本化租賃負債納入槓桿考量
         debt_val = max(float(total_debt + operating_lease_liability), 0.0)
 
+        effective_min_wacc = float(self.min_wacc)
+        if risk_free_rate is not None:
+            safe_rf = max(0.005, min(float(risk_free_rate), 0.08))
+            effective_min_wacc = max(effective_min_wacc, min(safe_rf + float(min_rf_spread), self.max_wacc))
+
         current_p = float(initial_price)
         current_wacc = 0.08  # 初始預設值
         final_diluted_shares = float(basic_shares)
@@ -205,9 +212,9 @@ class IterativeDCFSolver:
             we = equity_val / firm_val
             wd = debt_val / firm_val
 
-            # 4. 更新當期 WACC (含 WACC Premium 與上下限 Clamp)
+            # 4. 更新當期 WACC (含 WACC Premium 與 WACCGuardrail 對齊之下限 Clamp)
             raw_wacc = (we * ke) + (wd * kd_after_tax) + float(wacc_premium)
-            current_wacc = max(min(raw_wacc, self.max_wacc), self.min_wacc)
+            current_wacc = max(min(raw_wacc, self.max_wacc), effective_min_wacc)
 
             # 5. 呼叫外部折現邏輯，計算當期理論 Enterprise Value
             ev_calc, tv_calc, pv_tv_calc = discount_fn(current_wacc)

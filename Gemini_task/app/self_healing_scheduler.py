@@ -2,8 +2,9 @@ import time
 import sys
 import os
 import logging
+import threading
 import traceback
-from typing import Callable, Any
+from typing import Callable, Any, Dict, Optional
 
 # 將當前路徑的父目錄與 demo 目錄加入 Python path，以便正確 import
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -24,8 +25,25 @@ class SelfHealingScheduler:
     包裹執行任務，具備故障偵測、自適應 PID 控流回饋、資料庫重置與最多 3 次自癒重試。
     """
     def __init__(self, failure_threshold: int = 3, recovery_timeout: float = 30.0):
+        self.failure_threshold = failure_threshold
+        self.recovery_timeout = recovery_timeout
         self.breaker = CircuitBreaker(failure_threshold=failure_threshold, recovery_timeout=recovery_timeout)
+        self._breakers: Dict[str, CircuitBreaker] = {}
+        self._breakers_lock = threading.Lock()
         self.max_retries = 3
+
+    def get_breaker(self, breaker_key: Optional[str] = None) -> CircuitBreaker:
+        """依 task_type 取得專屬斷路器，防止單一外部來源失敗牽連不相關任務。"""
+        clean_key = str(breaker_key or "").strip().lower()
+        if not clean_key:
+            return self.breaker
+        with self._breakers_lock:
+            if clean_key not in self._breakers:
+                self._breakers[clean_key] = CircuitBreaker(
+                    failure_threshold=self.failure_threshold,
+                    recovery_timeout=self.recovery_timeout,
+                )
+            return self._breakers[clean_key]
 
     def verify_system_state(self) -> bool:
         """
@@ -59,12 +77,13 @@ class SelfHealingScheduler:
 
         return True
 
-    def execute_with_healing(self, task_func: Callable[..., Any], *args, **kwargs) -> Any:
+    def execute_with_healing(self, task_func: Callable[..., Any], *args, breaker_key: Optional[str] = None, **kwargs) -> Any:
         """
         [Observe-Act-Verify] 具備自癒能力的任務執行包裝器
         """
-        if not self.breaker.can_execute():
-            logger.critical(f"斷路器處於開啟 (OPEN) 狀態。任務 {task_func.__name__} 拒絕執行")
+        active_breaker = self.get_breaker(breaker_key)
+        if not active_breaker.can_execute():
+            logger.critical(f"斷路器 ({breaker_key or 'default'}) 處於開啟 (OPEN) 狀態。任務 {task_func.__name__} 拒絕執行")
             raise RuntimeError("Service temporarily unavailable due to open circuit breaker.")
 
         retry_count = 0
@@ -76,8 +95,8 @@ class SelfHealingScheduler:
                 
                 result = task_func(*args, **kwargs)
                 
-                # 執行成功，觀測並重置斷路器
-                self.breaker.observe_success()
+                # 執行成功，觀測並重置該任務專屬斷路器
+                active_breaker.observe_success()
                 return result
 
             except (AttributeError, TypeError, NameError, SyntaxError, ImportError, IndentationError) as fatal_err:
@@ -91,12 +110,12 @@ class SelfHealingScheduler:
                 tb = traceback.format_exc()
                 logger.error(f"偵測到任務 {task_func.__name__} 執行異常。\nException: {e}\nTraceback:\n{tb}")
                 
-                # 每次執行失敗，皆應向斷路器回報
-                self.breaker.observe_failure()
+                # 每次執行失敗，皆向該任務專屬斷路器回報
+                active_breaker.observe_failure()
                 
                 retry_count += 1
-                if retry_count > self.max_retries or self.breaker.state == "OPEN":
-                    logger.critical(f"任務 {task_func.__name__} 已達最大自癒重試次數 ({self.max_retries}) 或斷路器已開啟 (OPEN)，自癒宣告失敗")
+                if retry_count > self.max_retries or active_breaker.state == "OPEN":
+                    logger.critical(f"任務 {task_func.__name__} ({breaker_key or 'default'}) 已達最大自癒重試次數 ({self.max_retries}) 或斷路器已開啟 (OPEN)，自癒宣告失敗")
                     raise e
 
 

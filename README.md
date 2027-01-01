@@ -37,18 +37,19 @@ In financial markets where information is fragmented or obscured by black-box he
   * Real-time **Cloud Usage & Budget Gauge** tracking daily requests (RPD), token consumption (input / output / thinking), per-minute rate limits (RPM / TPM), and estimated daily USD spend, automatically stepping down to lightweight cloud or local GPU models when quota thresholds are approached.
 
 ### 4. Blended Fair Value Valuation Engine (`/valuation/`)
-* Combines fundamental Discounted Cash Flow (DCF) projections with relative valuation multiples (`PE`, `PB`, `PS`) and dedicated ETF valuation templates to derive balanced intrinsic value ranges.
-* Includes Weighted Average Cost of Capital (WACC) guardrails, Enterprise-to-Equity Value (EV) bridges, Monte Carlo simulation distributions, 2D sensitivity matrices, and auditable assumption version history (`ValuationAssumptionHistory`).
+* Combines fundamental Discounted Cash Flow (DCF) projections with relative valuation multiples (`PE`, `PB`, `EV/EBITDA`, `Graham Value`) and dedicated ETF NAV/discount-premium valuation templates to derive balanced intrinsic value ranges.
+* Enforces exact ordinary share-capital prioritization (`普通股股本 > 股本合計`, filtering out `預收股本`, treasury shares, and cancellation counts) and componentized interest-bearing debt aggregation (including full-width/half-width lease liabilities) across `WACCCalculator` and `FinancialDataLoader`.
+* Integrates market-aware dynamic Risk-Free Rates (`1.75%` TW baseline; dynamic `macro_data_us.US_10Y_BOND` for US with `4.2%` fallback), synchronized WACC floors across `IterativeDCFSolver` and `WACCGuardrail`, contiguous-quarter TTM annualization, exact `(year, quarter)` YoY growth alignment, non-destructive US `SecFinancialXbrl` supplementation, gap-aware 12-quarter MOPS backfill (`ensure_data_freshness_sync` with 24h Redis `fin_nodata` negative caching and non-blocking 45s watch-screen timeout), Monte Carlo distributions, 2D sensitivity matrices, and auditable assumption version history (`ValuationAssumptionHistory`).
 
 ### 5. Macroeconomic Observatory (`/macro/`)
 * Symmetrical macroeconomic dashboard covering Taiwan and the United States across three institutional asset-allocation pillars:
-  * **Liquidity & Money Supply**: M1B / M2 YoY growth dynamics.
-  * **Inflation Trajectory**: Headline CPI and Core CPI YoY trends.
-  * **Monetary Policy & Yield Spreads**: Federal Funds Rate, 10Y-2Y Treasury yield curve spread, and Taiwan foreign exchange reserves relative to benchmark equity indices.
+  * **Liquidity & Money Supply**: M1B / M2 YoY and Central Bank reserve money (`EF01M01`) growth dynamics.
+  * **Real Output & Inflation Trajectory**: Live DGBAS (`www.stat.gov.tw`) quarterly Taiwan GDP YoY (`TW_GDP_YOY`) ingestion with automatic revision calibration on every sync, plus headline CPI and Core CPI YoY trends.
+  * **Monetary Policy & Yield Spreads**: Central Bank discount rate (`EG2AM01`), overnight rate, US Federal Funds Rate, US 10Y Treasury yield (`US_10Y_BOND`), 10Y-2Y Treasury yield curve spread, and Taiwan foreign exchange reserves relative to benchmark equity indices, all fetched via `safe_http_get` with explicit `(5, 20)` timeouts and per-indicator exception isolation.
 
 ### 6. Self-Healing Task Scheduler & Timezone-Aligned Automation (`/scheduler/`)
-* Unified `Asia/Taipei` timezone orchestration across Celery Beat, Celery Workers, and the integrated `Gemini_task` self-healing scheduler.
-* Automated recurring pipelines for post-market Taiwan institutional chips and margin balances (Mon-Fri 18:15), weekly TDCC shareholder distribution sync (Sat 09:00), weekly US SEC 13F institutional filings sync (Sun 07:00), bilingual financial news scraping, and market-wide batch valuation updates.
+* Unified `Asia/Taipei` timezone orchestration across Celery Beat, Celery Workers, and the integrated `Gemini_task` self-healing scheduler (`SelfHealingScheduler`), featuring per-task (`breaker_key` / `task_type`) thread-safe `CircuitBreaker` isolation so external source outages (e.g., US FRED vs. TW CBC/DGBAS) never cascade across unrelated scheduled jobs.
+* Automated recurring pipelines for post-market Taiwan institutional chips and margin balances, weekly TDCC shareholder distribution sync, weekly US SEC 13F institutional filings sync, daily TW/US macroeconomic updates, bilingual financial news scraping, non-blocking single-ticker historical MOPS financial backfill, and market-wide batch valuation updates.
 
 ---
 
@@ -83,7 +84,7 @@ To elevate the platform from standard indicator plotting to production-grade qua
 * **Secret & Credential Isolation**: All database credentials, Django `SECRET_KEY`, SEC EDGAR user-agent identities, and third-party API keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `Finnhub_API_Key`) are loaded strictly from git-ignored `.env` files (see `demo/.env.example`).
 * **Header-Only API Key Transport**: Cloud LLM requests transmit credentials exclusively via the `x-goog-api-key` HTTP header rather than URL query parameters, preventing key exposure in reverse-proxy logs and exception tracebacks.
 * **CSRF, Session & Rate-Limit Defense**: State-changing endpoints (`/wiki/api/*`, `/chips/api/refresh/*`) enforce Django `CSRF + Session` verification (with optional `AI_ACCESS_PASSCODE` session lock), immediate client-side button locking, server-side 5-to-10-minute cooldown rate limits (`HTTP 429`), and Redis distributed task locks.
-* **SQL Injection & Serialization Safety**: All database queries enforce SQLAlchemy parameterized bindings (`text(...)` and `bindparam(..., expanding=True)`), while recursive JSON payload sanitizers eliminate `Decimal`, `NaN`, and `Infinity` serialization failures.
+* **SQL Injection, SSRF & Serialization Safety**: All database queries enforce SQLAlchemy parameterized bindings (`text(...)` and `bindparam(..., expanding=True)`), external HTTP requests traverse `safe_http_get` (`certifi` TLS verification, `ALLOWED_EXTERNAL_HOSTS` SSRF allowlist, and explicit connect/read timeouts), and recursive JSON sanitizers (`json_safe_value` / `allow_nan=False`) eliminate `Decimal`, `NumPy`, `NaN`, and `Infinity` serialization failures.
 
 ---
 
@@ -93,7 +94,7 @@ To elevate the platform from standard indicator plotting to production-grade qua
 * **Frontend**: HTML5, JavaScript (ES6+), Bootstrap 5, HTMX, ApexCharts.js, Plotly.js
 * **Database**: MySQL 8.0+, SQLAlchemy 2.x, `mysql-connector-python` / `PyMySQL` connection pooling
 * **Quantitative, ML & NLP**: Pandas (vectorized Pivot & time-series), NumPy, Scikit-learn, SHAP, TensorFlow / PyTorch, HuggingFace Transformers (`Erlangshen-Roberta`, `FinBERT`)
-* **LLM & External Data Integrations**: Google Gemini REST API (`v1beta`), local Ollama (`gemma4`), `yfinance`, TWSE / TPEx / TDCC Open Data REST APIs, SEC EDGAR REST / XBRL APIs, FRED API
+* **LLM & External Data Integrations**: Google Gemini REST API (`v1beta`), local Ollama (`gemma4`), `yfinance`, Taiwan Central Bank (`cpx.cbc.gov.tw`), Taiwan DGBAS (`www.stat.gov.tw`), MOPS (`mops.twse.com.tw` via Playwright), TWSE / TPEx / TDCC Open Data REST APIs, SEC EDGAR REST / XBRL APIs, FRED API
 * **Containerization**: Docker, Docker Compose (`docker-compose.yml` for development, `docker-compose.prod.yml` with Nginx reverse proxy for production)
 
 ---
@@ -106,11 +107,11 @@ To elevate the platform from standard indicator plotting to production-grade qua
 * `stock_margin_balance`: Daily Taiwan margin purchase/redemption, short sale/covering, balances, and utilization rates.
 * `stock_shareholder_distribution` / `stock_tdcc_weekly_summary`: Raw 15-tier TDCC holding records and pre-aggregated retail vs. whale ownership ratios.
 * `stock_broker_branches`: Key broker branch buy/sell volumes, net lots, average execution cost estimates, and broker style classifications.
-* `sec_13f_holdings` / `sec_edgar_*`: Quarterly institutional 13F portfolios, Form 4 insider trades, and standardized XBRL financial facts.
-* `financial_raw_tw` / `financial_raw_us` / `stock_metrics`: Quarterly and annual financial statement items and valuation multiples.
-* `master_selection` / `valuation_*`: Ranked Buffett, Lynch, and O'Neil stock selections and auditable DCF valuation assumption histories.
+* `sec_13f_holdings` / `sec_financial_xbrl`: Quarterly institutional 13F portfolios, Form 4 insider trades, and standardized XBRL financial facts.
+* `financial_raw_tw` / `financial_raw_us` / `stock_metrics` / `stock_monthly_revenue`: Quarterly and annual financial statement items (with strict US QTD deduplication), valuation multiples, and Taiwan monthly revenue series.
+* `master_selection` / `valuation_assumption_history` / `valuation_*`: Ranked Buffett, Lynch, and O'Neil stock selections and auditable SCD Type 2 DCF valuation assumption histories with guardrail flags.
 * `llm_wiki_*`: Cloud/local AI token usage logs, daily cost tracking, and analysis session records.
-* `macro_tw` / `macro_us` / `dim_trading_calendar` / `backtest_results` / `model_registry`: Macroeconomic series, exchange calendars, walk-forward backtest metrics, and dynamic ML routing states.
+* `macro_data_tw` / `macro_data_us` / `dim_trading_calendar` / `backtest_results` / `model_registry`: Macroeconomic series, exchange calendars, walk-forward backtest metrics, and dynamic ML routing states.
 
 ---
 
@@ -170,9 +171,12 @@ The platform enforces automated unit, security, and browser end-to-end verificat
    * **Chips Pipeline & Resilience (`institutional_chips/tests.py`)**: Verifies 50-date chunked SQLAlchemy `expanding=True` queries across 120-to-500-day horizons, `>= 1,200` daily coverage smart table routing, intraday empty-payload & headless-container Selenium fallback guards, Big5 corrupt-byte decoding (`errors='replace'`), `.TW` / `.TWO` market resolution (`stocks_tw`), 15-second transitional Redis locks with cache invalidation, strict `allow_nan=False` JSON sanitization, CSRF + 5-minute cooldown enforcement, and background `yfinance` thread timeout safety.
    * **AI Workstation & Quota Security (`llm_wiki/tests.py`)**: Verifies removal of legacy file-write endpoints, passcode & session unlock flows, CSRF enforcement, `x-goog-api-key` header-only authentication, NFKC prompt sanitization, bilingual alias resolution, and RPD / budget threshold tracking.
 
-2. **Quantitative Phases 0-3 Regression Suite (`41 tests`)**:
+2. **Valuation, Macroeconomic & Pipeline Resilience Suites (`53 Django tests` + `47 unittest tests`)**:
    ```bash
    cd demo
-   python -m unittest discover -s stock_Django/tests -p "test_*.py" -v
+   python manage.py check
+   python manage.py test valuation.tests market_data.tests institutional_chips.tests llm_wiki.tests --keepdb
+   python -m unittest stock_Django.tests.test_financial_pipeline_repairs stock_Django.tests.test_scheduler_and_list_pipeline stock_Django.tests.test_fundamental_scheduler_and_docker_opt stock_Django.tests.test_security_and_data_repairs -v
    ```
-   * Covers trading calendar timezone boundaries (`Phase 0`), walk-forward scaler isolation and $T+1$ friction costs (`Phase 1`), bilingual sentiment calibration and `RobustSHAPEncoder` bounds (`Phase 2`), and dynamic LSTM/RandomForest OOS routing (`Phase 3`).
+   * **Valuation, WACC & Macroeconomic Regression (`valuation.tests`, `market_data.tests`)**: Verifies `2368.TW` ordinary share-capital prioritization over `預收股本`, componentized interest-bearing debt sums, market-specific `rf` + `IterativeDCFSolver` / `WACCGuardrail` floor alignment, contiguous TTM & YoY growth guards, isolated CBC indicator parsing (`EF01M01` / `EG2AM01`), and DGBAS `TW_GDP_YOY` BOM/`NFKC` parsing with automatic revision calibration.
+   * **Quantitative Phases 0-3 & Pipeline Resilience (`stock_Django/tests/`)**: Covers trading calendar timezone boundaries (`Phase 0`), walk-forward scaler isolation and $T+1$ friction costs (`Phase 1`), bilingual sentiment calibration and `RobustSHAPEncoder` bounds (`Phase 2`), dynamic LSTM/RandomForest OOS routing (`Phase 3`), gap-aware MOPS historical backfill with `fin_nodata` cooldowns, and per-task `SelfHealingScheduler` `CircuitBreaker` isolation.
